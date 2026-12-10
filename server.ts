@@ -19,7 +19,11 @@ import {
   probeGeminiModel,
   resolveGeminiModel,
 } from './src/server/geminiAnalyzer';
-import { validateHhUrl } from './src/server/hhParser';
+import {
+  fetchHhAreasTree,
+  fetchHhSuggestions,
+  validateHhUrl,
+} from './src/server/hhParser';
 import {
   getActiveJob,
   requestStopActiveJob,
@@ -37,6 +41,14 @@ import {
   saveWorkspace,
   updateGeminiModelLimits,
 } from './src/server/storage';
+import {
+  appendActivityLog,
+  clearActivityLogs,
+  formatActivityLogsAsText,
+  queryActivityLogs,
+  readRawActivityLogJsonl,
+} from './src/server/activityLogger';
+import type { ActivityLogCategory, ActivityLogLevel, ActivityLogSource } from './src/shared/types';
 
 async function startServer() {
   const app = express();
@@ -72,6 +84,50 @@ async function startServer() {
     res.json({ ok: true, activeJob: job });
   });
 
+  app.get('/api/hh/suggest', async (req, res) => {
+    const text = typeof req.query.text === 'string' ? req.query.text.trim() : '';
+    if (text.length < 2) {
+      res.json({ ok: true, items: [] });
+      return;
+    }
+    try {
+      const items = await fetchHhSuggestions(text.slice(0, 120));
+      res.json({ ok: true, items });
+    } catch (err) {
+      appendActivityLog({
+        category: 'hh',
+        level: 'warn',
+        action: 'hh.suggest.error',
+        message: `Ошибка загрузки подсказок hh.ru для «${text.slice(0, 40)}».`,
+        details: { error: err instanceof Error ? err.message : String(err) },
+      });
+      res.json({ ok: true, items: [] });
+    }
+  });
+
+  app.get('/api/hh/areas', async (_req, res) => {
+    try {
+      const result = await fetchHhAreasTree();
+      appendActivityLog({
+        category: 'hh',
+        level: 'info',
+        action: 'hh.areas.loaded',
+        message: `Справочник регионов hh.ru загружен (источник: ${result.source}, стран: ${result.areas.length}).`,
+        details: { source: result.source, countriesCount: result.areas.length },
+      });
+      res.json({ ok: true, areas: result.areas, source: result.source });
+    } catch (err) {
+      appendActivityLog({
+        category: 'hh',
+        level: 'error',
+        action: 'hh.areas.error',
+        message: 'Не удалось загрузить справочник регионов hh.ru.',
+        details: { error: err instanceof Error ? err.message : String(err) },
+      });
+      res.status(500).json({ error: 'Не удалось загрузить справочник регионов hh.ru.' });
+    }
+  });
+
   app.post('/api/hh/collect', (req, res) => {
     const body = req.body as Partial<CollectRequestPayload>;
     const mode = body.mode === 'urls' ? 'urls' : 'search';
@@ -97,14 +153,20 @@ async function startServer() {
       }
     }
 
+    const areas = Array.isArray(body.areas)
+      ? body.areas.map(String).filter((a) => /^\d{1,8}$/.test(a.trim()))
+      : undefined;
+
     const result = startCollectionJob({
       mode,
       query: body.query?.trim(),
       area: body.area?.trim(),
+      areas,
       experience: body.experience?.trim(),
       limit: Number(body.limit) || 15,
       urls: Array.isArray(body.urls) ? body.urls.map(String) : undefined,
       includeSimilar: Boolean(body.includeSimilar),
+      similarLimit: Number(body.similarLimit) || 10,
       similarPerVacancy: Number(body.similarPerVacancy) || 2,
     });
 
@@ -164,23 +226,47 @@ async function startServer() {
     ws.vacancies = [vacancy, ...ws.vacancies];
     const saved = saveWorkspace(ws);
 
+    appendActivityLog({
+      category: 'workspace',
+      level: 'info',
+      action: 'vacancy.manual.add',
+      message: `Добавлена вакансия вручную: «${vacancy.title}» (${vacancy.company}).`,
+      details: { id: vacancy.id, area: vacancy.area, keySkillsCount: vacancy.keySkills.length, descChars: vacancy.description.length },
+    });
+
     res.status(201).json({ ok: true, vacancy, workspace: saved });
   });
 
   app.delete('/api/vacancies/:id', (req, res) => {
     const id = req.params.id;
     const ws = loadWorkspace();
+    const target = ws.vacancies.find((v) => v.id === id);
     ws.vacancies = ws.vacancies.filter((v) => v.id !== id);
     const saved = saveWorkspace(ws);
+    appendActivityLog({
+      category: 'workspace',
+      level: 'info',
+      action: 'vacancy.delete',
+      message: `Удалена вакансия: ${target ? `«${target.title}»` : id}.`,
+      details: { id, remainingCount: saved.vacancies.length },
+    });
     res.json({ ok: true, workspace: saved });
   });
 
   app.post('/api/vacancies/clear', (_req, res) => {
     const ws = loadWorkspace();
+    const prevCount = ws.vacancies.length;
     ws.vacancies = [];
     ws.lastCollectionNotice = null;
     ws.lastAnalysisNotice = null;
     const saved = saveWorkspace(ws);
+    appendActivityLog({
+      category: 'workspace',
+      level: 'warn',
+      action: 'vacancies.clear',
+      message: `Список вакансий очищен (удалено ${prevCount} шт.).`,
+      details: { removedCount: prevCount },
+    });
     res.json({ ok: true, workspace: saved });
   });
 
@@ -188,15 +274,24 @@ async function startServer() {
     const ws = loadWorkspace();
     const demoItems = createDemoVacancies();
     const existingIds = new Set(ws.vacancies.map((v) => v.id));
+    let added = 0;
     for (const item of demoItems) {
       if (!existingIds.has(item.id)) {
         ws.vacancies.push(item);
+        added += 1;
       }
     }
     if (!ws.resumeText.trim()) {
       ws.resumeText = DEMO_RESUME_SAMPLE;
     }
     const saved = saveWorkspace(ws);
+    appendActivityLog({
+      category: 'workspace',
+      level: 'info',
+      action: 'vacancies.demo.load',
+      message: `Загружена демо-выборка (добавлено ${added} вакансий, всего ${saved.vacancies.length}).`,
+      details: { added, total: saved.vacancies.length },
+    });
     res.json({ ok: true, workspace: saved });
   });
 
@@ -242,6 +337,18 @@ async function startServer() {
     }
 
     const saved = saveWorkspace(ws);
+    appendActivityLog({
+      category: 'workspace',
+      level: 'info',
+      action: 'workspace.settings.save',
+      message: 'Обновлены настройки рабочей области (резюме / стоп-слова / синонимы).',
+      details: {
+        updatedResume: typeof body.resumeText === 'string',
+        resumeChars: saved.resumeText.length,
+        stopWordsCount: saved.stopWords.length,
+        synonymGroupsCount: saved.synonymGroups.length,
+      },
+    });
     res.json({ ok: true, workspace: saved });
   });
 
@@ -276,7 +383,9 @@ async function startServer() {
   app.post('/api/gemini/probe', async (req, res) => {
     const body = (req.body || {}) as { model?: string };
     const model = resolveGeminiModel(body.model);
+    const startedAt = Date.now();
     const result = await probeGeminiModel(model);
+    const durationMs = Date.now() - startedAt;
     const geminiUsage = recordGeminiCallOutcome({
       model,
       status: result.health,
@@ -284,6 +393,26 @@ async function startServer() {
       quotaScope: result.quotaScope,
       errorMessage: result.ok ? undefined : result.message,
       consumeRequest: result.consumeRequest,
+    });
+
+    appendActivityLog({
+      category: 'gemini',
+      level: result.ok ? 'info' : 'error',
+      action: 'gemini.probe',
+      message: `Проверка модели ${model} (${durationMs} мс): ${result.message}`,
+      details: {
+        model,
+        ok: result.ok,
+        health: result.health,
+        quotaScope: result.quotaScope,
+        httpStatus: result.httpStatus,
+        apiStatus: result.apiStatus,
+        quotaIds: result.quotaIds,
+        retryAfterSec: result.retryAfterSec,
+        totalTokens: result.totalTokens,
+        durationMs,
+        rawDetail: result.rawDetail,
+      },
     });
 
     res.json({
@@ -309,6 +438,13 @@ async function startServer() {
     }
 
     const geminiUsage = updateGeminiModelLimits(parsed);
+    appendActivityLog({
+      category: 'gemini',
+      level: 'info',
+      action: 'gemini.limits.update',
+      message: `Обновлены дневные лимиты моделей Gemini: ${JSON.stringify(parsed)}.`,
+      details: { limits: parsed },
+    });
     res.json({ ok: true, geminiUsage });
   });
 
@@ -319,6 +455,13 @@ async function startServer() {
         ? body.model
         : undefined;
     const geminiUsage = resetGeminiDailyUsage(targetModel);
+    appendActivityLog({
+      category: 'gemini',
+      level: 'warn',
+      action: 'gemini.usage.reset',
+      message: `Сброшен локальный счётчик запросов Gemini (${targetModel ?? 'все модели'}).`,
+      details: { targetModel: targetModel ?? 'all' },
+    });
     res.json({ ok: true, geminiUsage });
   });
 
@@ -336,6 +479,13 @@ async function startServer() {
     });
 
     if (!result.started) {
+      appendActivityLog({
+        category: 'gemini',
+        level: 'warn',
+        action: 'gemini.analyze.rejected',
+        message: `Запуск ИИ-разбора отклонён: ${result.error}`,
+        details: { model: body.model, error: result.error },
+      });
       res.status(400).json({ error: result.error });
       return;
     }
@@ -344,8 +494,108 @@ async function startServer() {
   });
 
   app.post('/api/cache/clear', (_req, res) => {
+    const prev = getAiCacheCount();
     clearAiCache();
+    appendActivityLog({
+      category: 'workspace',
+      level: 'warn',
+      action: 'cache.clear',
+      message: `Локальный кэш ИИ-описаний очищен (было записей: ${prev}).`,
+      details: { previousCount: prev },
+    });
     res.json({ ok: true, aiCacheCount: 0 });
+  });
+
+  // --- Activity Logs API (for user inspection & automated diagnostics) ---
+
+  const VALID_LEVELS = new Set<string>(['info', 'warn', 'error', 'all']);
+  const VALID_CATEGORIES = new Set<string>(['ui', 'hh', 'gemini', 'workspace', 'export', 'job', 'system', 'all']);
+  const VALID_SOURCES = new Set<string>(['server', 'client', 'all']);
+
+  app.get('/api/logs', (req, res) => {
+    const levelRaw = typeof req.query.level === 'string' ? req.query.level : 'all';
+    const catRaw = typeof req.query.category === 'string' ? req.query.category : 'all';
+    const srcRaw = typeof req.query.source === 'string' ? req.query.source : 'all';
+    const q = typeof req.query.q === 'string' ? req.query.q.slice(0, 120) : '';
+    const limit = Math.max(1, Math.min(1000, Number(req.query.limit) || 250));
+
+    const result = queryActivityLogs({
+      limit,
+      level: VALID_LEVELS.has(levelRaw) ? (levelRaw as ActivityLogLevel | 'all') : 'all',
+      category: VALID_CATEGORIES.has(catRaw) ? (catRaw as ActivityLogCategory | 'all') : 'all',
+      source: VALID_SOURCES.has(srcRaw) ? (srcRaw as ActivityLogSource | 'all') : 'all',
+      q,
+    });
+
+    res.json({
+      ok: true,
+      ...result,
+      logFilePath: 'data/activity.log.jsonl',
+    });
+  });
+
+  app.post('/api/logs/client', (req, res) => {
+    const body = (req.body || {}) as {
+      events?: Array<{
+        level?: unknown;
+        category?: unknown;
+        action?: unknown;
+        message?: unknown;
+        details?: unknown;
+      }>;
+    };
+
+    const rawEvents = Array.isArray(body.events) ? body.events.slice(0, 30) : [];
+    let recorded = 0;
+
+    for (const ev of rawEvents) {
+      if (!ev || typeof ev !== 'object') continue;
+      const action = typeof ev.action === 'string' ? ev.action.trim() : '';
+      const message = typeof ev.message === 'string' ? ev.message.trim() : '';
+      if (!action || !message) continue;
+
+      const level: ActivityLogLevel =
+        ev.level === 'error' || ev.level === 'warn' || ev.level === 'info' ? ev.level : 'info';
+      const category: ActivityLogCategory =
+        typeof ev.category === 'string' && VALID_CATEGORIES.has(ev.category) && ev.category !== 'all'
+          ? (ev.category as ActivityLogCategory)
+          : 'ui';
+      const details =
+        ev.details && typeof ev.details === 'object' && !Array.isArray(ev.details)
+          ? (ev.details as Record<string, unknown>)
+          : undefined;
+
+      appendActivityLog({
+        source: 'client',
+        level,
+        category,
+        action,
+        message,
+        details,
+      });
+      recorded += 1;
+    }
+
+    res.status(202).json({ ok: true, recorded });
+  });
+
+  app.post('/api/logs/clear', (_req, res) => {
+    clearActivityLogs();
+    res.json({ ok: true });
+  });
+
+  app.get('/api/logs/export', (req, res) => {
+    const format = req.query.format === 'jsonl' ? 'jsonl' : 'txt';
+    const stamp = new Date().toISOString().slice(0, 10);
+    if (format === 'jsonl') {
+      res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="vacansiyaradar-log-${stamp}.jsonl"`);
+      res.send(readRawActivityLogJsonl());
+    } else {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="vacansiyaradar-log-${stamp}.txt"`);
+      res.send(formatActivityLogsAsText());
+    }
   });
 
   const httpServer = http.createServer(app);
@@ -370,6 +620,20 @@ async function startServer() {
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
+    const ws = loadWorkspace();
+    appendActivityLog({
+      category: 'system',
+      level: 'info',
+      action: 'server.start',
+      message: `Сервер ВакансияРадар запущен на порту ${PORT} (вакансий в базе: ${ws.vacancies.length}, Gemini ключ: ${isGeminiConfigured() ? 'подключён' : 'не задан'}).`,
+      details: {
+        port: PORT,
+        vacanciesCount: ws.vacancies.length,
+        aiCacheCount: getAiCacheCount(),
+        geminiConfigured: isGeminiConfigured(),
+        defaultModel: DEFAULT_GEMINI_MODEL,
+      },
+    });
     console.log(`ВакансияРадар запущен на http://localhost:${PORT}`);
   });
 }

@@ -31,6 +31,7 @@ export interface Vacancy {
   extractedKeywords: ExtractedKeyword[];
   fromCache?: boolean;
   similarSourceId?: string;
+  similarSourceTitle?: string;
 }
 
 export interface SynonymGroup {
@@ -152,14 +153,28 @@ export interface AnalyticsSummary {
   titleStats: TitleStatistics;
 }
 
+export interface HhAreaNode {
+  id: string;
+  parentId: string | null;
+  name: string;
+  areas: HhAreaNode[];
+}
+
+export interface HhSuggestion {
+  text: string;
+  kind: 'position' | 'query';
+}
+
 export interface CollectRequestPayload {
   mode: 'search' | 'urls';
   query?: string;
   area?: string;
+  areas?: string[];
   experience?: string;
   limit?: number;
   urls?: string[];
   includeSimilar?: boolean;
+  similarLimit?: number;
   similarPerVacancy?: number;
 }
 
@@ -222,3 +237,26 @@ export interface AnalyzeRequestPayload {
   model?: AllowedGeminiModel;
   maxRequests?: number;
 }
+
+export type ActivityLogLevel = 'info' | 'warn' | 'error';
+export type ActivityLogSource = 'server' | 'client';
+export type ActivityLogCategory =
+  | 'ui'
+  | 'hh'
+  | 'gemini'
+  | 'workspace'
+  | 'export'
+  | 'job'
+  | 'system';
+
+export interface ActivityLogEntry {
+  id: string;
+  ts: string;
+  source: ActivityLogSource;
+  level: ActivityLogLevel;
+  category: ActivityLogCategory;
+  action: string;
+  message: string;
+  details?: Record<string, unknown>;
+}
+

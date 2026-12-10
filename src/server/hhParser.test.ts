@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildHhSearchUrl,
+  buildHhSimilarSearchUrl,
   detectHhBlockOrCaptcha,
   parseHhSearchHtml,
   parseHhVacancyHtml,
@@ -25,6 +27,37 @@ test('validateHhUrl allows only https hh.ru domains and blocks SSRF targets', ()
   assert.equal(validateHhUrl('https://user:pass@hh.ru/vacancy/12345').ok, false);
 });
 
+test('buildHhSearchUrl builds multi-area query parameters cleanly', () => {
+  const url = buildHhSearchUrl({
+    query: 'Python разработчик',
+    areas: ['1', '2', '1624'],
+    experience: 'between1And3',
+    page: 0,
+  });
+  const parsed = new URL(url);
+  assert.equal(parsed.origin, 'https://hh.ru');
+  assert.equal(parsed.pathname, '/search/vacancy');
+  assert.equal(parsed.searchParams.get('text'), 'Python разработчик');
+  assert.deepEqual(parsed.searchParams.getAll('area'), ['1', '2', '1624']);
+  assert.equal(parsed.searchParams.get('experience'), 'between1And3');
+});
+
+test('buildHhSimilarSearchUrl uses real hh.ru from=similar_vacancies&vacancy_id= endpoint', () => {
+  const url = buildHhSimilarSearchUrl({
+    hhId: '131489660',
+    areas: ['1', '2'],
+    experience: 'between3And6',
+    page: 1,
+  });
+  const parsed = new URL(url);
+  assert.equal(parsed.pathname, '/search/vacancy');
+  assert.equal(parsed.searchParams.get('from'), 'similar_vacancies');
+  assert.equal(parsed.searchParams.get('vacancy_id'), '131489660');
+  assert.deepEqual(parsed.searchParams.getAll('area'), ['1', '2']);
+  assert.equal(parsed.searchParams.get('experience'), 'between3And6');
+  assert.equal(parsed.searchParams.get('page'), '1');
+});
+
 test('detectHhBlockOrCaptcha stops cleanly on captcha, 403, and 429', () => {
   const captcha = detectHhBlockOrCaptcha(200, '<html>Подтвердите, что вы не робот</html>', 'https://hh.ru/account/captcha');
   assert.equal(captcha.blocked, true);
@@ -42,7 +75,7 @@ test('detectHhBlockOrCaptcha stops cleanly on captcha, 403, and 429', () => {
   assert.equal(ok.blocked, false);
 });
 
-test('parseHhVacancyHtml extracts full description, all key skills, and similar IDs', () => {
+test('parseHhVacancyHtml extracts full description, all key skills, and similar IDs from DOM markup', () => {
   const fixtureHtml = `
     <html>
       <body>
@@ -75,11 +108,55 @@ test('parseHhVacancyHtml extracts full description, all key skills, and similar 
   assert.deepEqual(parsed.similarIds, ['55566677']);
 });
 
-test('parseHhSearchHtml extracts unique vacancy IDs from search markup', () => {
+test('parseHhVacancyHtml parses modern HH-Lux-InitialState and unions DOM skill tags without losing any', () => {
+  const initialState = {
+    vacancyView: {
+      vacancyFull: {
+        vacancy: {
+          name: 'Backend Python Developer',
+          description: '<p>Разработка высоконагруженных API на Python и FastAPI.</p>',
+          company: { visibleName: 'Яндекс' },
+          area: { name: 'Казань' },
+          workExperience: 'between3And6',
+          compensation: { from: 250000, to: 350000, currencyCode: 'RUR' },
+          keySkills: ['Python', 'FastAPI', 'PostgreSQL', 'Docker'],
+        },
+      },
+    },
+  };
+
+  const fixtureHtml = `
+    <html>
+      <body>
+        <template id="HH-Lux-InitialState">${JSON.stringify(initialState)}</template>
+        <div data-qa="skills-element"><span>Redis</span></div>
+        <div data-qa="skills-element"><span>Python</span></div>
+      </body>
+    </html>
+  `;
+
+  const parsed = parseHhVacancyHtml(fixtureHtml, '99988877', 'https://hh.ru/vacancy/99988877', 'hh_search');
+  assert.ok(parsed);
+  assert.equal(parsed.vacancy.title, 'Backend Python Developer');
+  assert.equal(parsed.vacancy.company, 'Яндекс');
+  assert.equal(parsed.vacancy.area, 'Казань');
+  assert.equal(parsed.vacancy.experience, 'От 3 до 6 лет');
+  assert.deepEqual(parsed.vacancy.keySkills, ['Python', 'FastAPI', 'PostgreSQL', 'Docker', 'Redis']);
+  assert.equal(parsed.vacancy.description.includes('FastAPI'), true);
+});
+
+test('parseHhSearchHtml prioritizes SERP vacancy cards over sidebar/promo links', () => {
   const searchHtml = `
-    <a href="https://hh.ru/vacancy/12345678?query=react">One</a>
-    <a href="/vacancy/12345678">Duplicate</a>
-    <a href="/vacancy/87654321?hhtmFrom=vacancy_search_list">Two</a>
+    <aside><a href="/vacancy/99999999">Sidebar Promo</a></aside>
+    <div data-qa="vacancy-serp__vacancy">
+      <a data-qa="serp-item__title" href="https://hh.ru/vacancy/12345678?query=react">One</a>
+    </div>
+    <div data-qa="vacancy-serp__vacancy">
+      <a data-qa="serp-item__title" href="/vacancy/12345678">Duplicate</a>
+    </div>
+    <div data-qa="vacancy-serp__vacancy">
+      <a data-qa="serp-item__title" href="/vacancy/87654321?hhtmFrom=vacancy_search_list">Two</a>
+    </div>
   `;
   assert.deepEqual(parseHhSearchHtml(searchHtml), ['12345678', '87654321']);
 });

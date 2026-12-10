@@ -82,20 +82,79 @@ test('estimateAnalysisForVacancies marks run as exceeding limit when model is da
   assert.equal(estimate.maxVacanciesWithinLimit, 0);
 });
 
-test('classifyGeminiError distinguishes daily quota exhaustion (non-retryable) from per-minute 429 (retryable)', () => {
-  const dailyErr = classifyGeminiError(
-    new Error('429 RESOURCE_EXHAUSTED: Quota exceeded for metric GenerateRequestsPerDayPerProjectPerModel-FreeTier'),
-  );
-  assert.equal(dailyErr.reason, 'ai_quota');
-  assert.equal(dailyErr.health, 'quota_exhausted');
-  assert.equal(dailyErr.quotaScope, 'daily');
-  assert.equal(dailyErr.retryable, false);
+test('classifyGeminiError distinguishes per-minute free_tier_requests 429 from daily RPD exhaustion and parses retryDelay', () => {
+  const realPerMinuteGoogleJson = JSON.stringify({
+    error: {
+      code: 429,
+      status: 'RESOURCE_EXHAUSTED',
+      message: 'Quota exceeded for quota metric generate_content_free_tier_requests. Please retry in 37.4s.',
+      details: [
+        {
+          '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+          violations: [
+            {
+              quotaMetric: 'generativelanguage.googleapis.com/generate_content_free_tier_requests',
+              quotaId: 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier',
+              quotaValue: '5',
+            },
+          ],
+        },
+        {
+          '@type': 'type.googleapis.com/google.rpc.RetryInfo',
+          retryDelay: '38s',
+        },
+      ],
+    },
+  });
 
-  const minuteErr = classifyGeminiError(
-    new Error('429 RESOURCE_EXHAUSTED: Rate limit exceeded per minute (RPM)'),
-  );
+  const minuteErr = classifyGeminiError(new Error(realPerMinuteGoogleJson));
   assert.equal(minuteErr.reason, 'ai_quota');
   assert.equal(minuteErr.health, 'rate_limited');
   assert.equal(minuteErr.quotaScope, 'minute');
   assert.equal(minuteErr.retryable, true);
+  assert.equal(minuteErr.retryAfterSec, 38);
+  assert.deepEqual(minuteErr.quotaIds, ['GenerateRequestsPerMinutePerProjectPerModel-FreeTier']);
+
+  const realDailyGoogleJson = JSON.stringify({
+    error: {
+      code: 429,
+      status: 'RESOURCE_EXHAUSTED',
+      message: 'Quota exceeded for quota metric generate_content_free_tier_requests.',
+      details: [
+        {
+          '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+          violations: [
+            {
+              quotaMetric: 'generativelanguage.googleapis.com/generate_content_free_tier_requests',
+              quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier',
+              quotaValue: '20',
+            },
+          ],
+        },
+      ],
+    },
+  });
+
+  const dailyErr = classifyGeminiError(new Error(realDailyGoogleJson));
+  assert.equal(dailyErr.reason, 'ai_quota');
+  assert.equal(dailyErr.health, 'quota_exhausted');
+  assert.equal(dailyErr.quotaScope, 'daily');
+  assert.equal(dailyErr.retryable, false);
+  assert.equal(dailyErr.message.includes('GenerateRequestsPerDayPerProjectPerModel-FreeTier'), true);
+
+  // Ambiguous 429 mentioning only free_tier_requests must NOT falsely claim daily exhaustion
+  const ambiguousErr = classifyGeminiError(
+    new Error('429 RESOURCE_EXHAUSTED: Quota exceeded for generate_content_free_tier_requests'),
+  );
+  assert.equal(ambiguousErr.quotaScope, 'unknown');
+  assert.equal(ambiguousErr.health, 'rate_limited');
+  assert.equal(ambiguousErr.retryable, true);
+
+  // 503 UNAVAILABLE high demand
+  const overloadedErr = classifyGeminiError(
+    new Error('{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}'),
+  );
+  assert.equal(overloadedErr.httpStatus, 503);
+  assert.equal(overloadedErr.apiStatus, 'UNAVAILABLE');
+  assert.equal(overloadedErr.retryable, true);
 });

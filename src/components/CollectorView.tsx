@@ -1,19 +1,25 @@
-import { Fragment, useEffect, useState, type FormEvent } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import {
   ChevronDown,
   ChevronRight,
+  Columns2,
   Database,
   ExternalLink,
   FileText,
   Link2,
+  List,
   Play,
   RefreshCw,
   Search,
   Trash2,
 } from 'lucide-react';
-import { fetchAnalysisEstimate } from '../lib/api';
 import {
-  HH_AREA_OPTIONS,
+  fetchAnalysisEstimate,
+  fetchHhAreasApi,
+  fetchHhSuggestionsApi,
+} from '../lib/api';
+import { logClientAction } from '../lib/clientLogger';
+import {
   HH_EXPERIENCE_OPTIONS,
   KEYWORD_GROUP_LABELS,
   REQUIREMENT_LEVEL_LABELS,
@@ -26,12 +32,17 @@ import type {
   AnalyzeRequestPayload,
   CollectRequestPayload,
   GeminiUsageSnapshot,
+  HhAreaNode,
+  HhSuggestion,
   ManualVacancyPayload,
   Vacancy,
 } from '../shared/types';
 import { GeminiBudgetPanel } from './GeminiBudgetPanel';
+import { RegionTreePicker } from './RegionTreePicker';
+import { SimilarComparisonTable } from './SimilarComparisonTable';
 
 type CollectTab = 'search' | 'urls' | 'manual';
+type VacanciesListView = 'all' | 'compare';
 
 interface CollectorViewProps {
   vacancies: Vacancy[];
@@ -86,15 +97,26 @@ export function CollectorView({
 
   // Search form
   const [query, setQuery] = useState('');
-  const [area, setArea] = useState('1');
+  const [selectedAreas, setSelectedAreas] = useState<string[]>(['1']);
+  const [areasTree, setAreasTree] = useState<HhAreaNode[]>([]);
+  const [areasLoading, setAreasLoading] = useState(false);
   const [experience, setExperience] = useState('between3And6');
   const [limit, setLimit] = useState(15);
   const [includeSimilar, setIncludeSimilar] = useState(false);
-  const [similarPerVacancy, setSimilarPerVacancy] = useState(2);
+  const [similarLimit, setSimilarLimit] = useState(10);
+
+  // Live hh.ru autocomplete suggestions
+  const [suggestions, setSuggestions] = useState<HhSuggestion[]>([]);
+  const [suggestOpen, setSuggestOpen] = useState(false);
+  const [suggestLoading, setSuggestLoading] = useState(false);
+  const [activeSuggestIndex, setActiveSuggestIndex] = useState(-1);
+  const suggestBoxRef = useRef<HTMLDivElement | null>(null);
+  const skipNextSuggestRef = useRef(false);
 
   // URLs form
   const [urlsText, setUrlsText] = useState('');
   const [urlsIncludeSimilar, setUrlsIncludeSimilar] = useState(false);
+  const [urlsSimilarLimit, setUrlsSimilarLimit] = useState(6);
 
   // Manual form
   const [manualTitle, setManualTitle] = useState('');
@@ -115,12 +137,127 @@ export function CollectorView({
   const [probingModel, setProbingModel] = useState<AllowedGeminiModel | null>(null);
   const [probeFeedback, setProbeFeedback] = useState<{ ok: boolean; message: string } | null>(null);
 
-  // Expanded vacancy row
+  // Collected vacancies table controls
+  const [vacanciesView, setVacanciesView] = useState<VacanciesListView>('all');
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
 
   const isBusy = Boolean(activeJob && (activeJob.status === 'running' || activeJob.status === 'stopping'));
   const pendingOrFailedCount = analytics.pendingVacancies + analytics.failedVacancies;
+
+  const { primaryCount, similarCount } = useMemo(() => {
+    let primary = 0;
+    let similar = 0;
+    for (const v of vacancies) {
+      if (v.source === 'hh_similar') similar += 1;
+      else primary += 1;
+    }
+    return { primaryCount: primary, similarCount: similar };
+  }, [vacancies]);
+
+  // Load hierarchical hh.ru areas tree once
+  useEffect(() => {
+    let cancelled = false;
+    setAreasLoading(true);
+    fetchHhAreasApi()
+      .then((res) => {
+        if (!cancelled && Array.isArray(res.areas)) {
+          setAreasTree(res.areas);
+        }
+      })
+      .catch(() => {
+        // Fallback tree inside RegionTreePicker handles offline mode
+      })
+      .finally(() => {
+        if (!cancelled) setAreasLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Debounced live hh.ru search suggestions
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (skipNextSuggestRef.current) {
+      skipNextSuggestRef.current = false;
+      return;
+    }
+    if (trimmed.length < 2) {
+      setSuggestions([]);
+      setSuggestOpen(false);
+      setActiveSuggestIndex(-1);
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      setSuggestLoading(true);
+      fetchHhSuggestionsApi(trimmed, controller.signal)
+        .then((res) => {
+          const items = Array.isArray(res.items) ? res.items : [];
+          setSuggestions(items);
+          setSuggestOpen(items.length > 0);
+          setActiveSuggestIndex(-1);
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setSuggestions([]);
+            setSuggestOpen(false);
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) {
+            setSuggestLoading(false);
+          }
+        });
+    }, 220);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [query]);
+
+  // Close suggestions dropdown on outside click
+  useEffect(() => {
+    if (!suggestOpen) return;
+    function handleOutside(e: MouseEvent) {
+      if (suggestBoxRef.current && !suggestBoxRef.current.contains(e.target as Node)) {
+        setSuggestOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [suggestOpen]);
+
+  function applySuggestion(text: string) {
+    skipNextSuggestRef.current = true;
+    setQuery(text);
+    setSuggestOpen(false);
+    setActiveSuggestIndex(-1);
+    logClientAction('ui.hh.suggest.pick', `Выбрана подсказка поиска hh.ru: «${text}».`, {
+      category: 'hh',
+      details: { query: text },
+    });
+  }
+
+  function handleQueryKeyDown(e: KeyboardEvent<HTMLInputElement>) {
+    if (!suggestOpen || suggestions.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveSuggestIndex((prev) => (prev + 1) % suggestions.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveSuggestIndex((prev) => (prev <= 0 ? suggestions.length - 1 : prev - 1));
+    } else if (e.key === 'Enter' && activeSuggestIndex >= 0 && suggestions[activeSuggestIndex]) {
+      e.preventDefault();
+      applySuggestion(suggestions[activeSuggestIndex].text);
+    } else if (e.key === 'Escape') {
+      setSuggestOpen(false);
+      setActiveSuggestIndex(-1);
+    }
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -164,6 +301,7 @@ export function CollectorView({
     e.preventDefault();
     setFormError(null);
     setFormSuccess(null);
+    setSuggestOpen(false);
     if (!query.trim()) {
       setFormError('Введите поисковый запрос, например: «Frontend разработчик» или «Аналитик данных».');
       return;
@@ -172,11 +310,11 @@ export function CollectorView({
       await onStartCollect({
         mode: 'search',
         query: query.trim(),
-        area,
+        areas: selectedAreas,
         experience,
-        limit,
+        limit: Math.max(1, Math.min(50, limit || 10)),
         includeSimilar,
-        similarPerVacancy,
+        similarLimit: includeSimilar ? Math.max(1, Math.min(50, similarLimit || 10)) : 0,
       });
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Не удалось запустить сбор.');
@@ -199,8 +337,9 @@ export function CollectorView({
       await onStartCollect({
         mode: 'urls',
         urls,
+        areas: selectedAreas,
         includeSimilar: urlsIncludeSimilar,
-        similarPerVacancy: 2,
+        similarLimit: urlsIncludeSimilar ? Math.max(1, Math.min(50, urlsSimilarLimit || 6)) : 0,
       });
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Не удалось запустить загрузку по ссылкам.');
@@ -336,36 +475,95 @@ export function CollectorView({
           {tab === 'search' && (
             <form onSubmit={handleSearchSubmit} className="space-y-4">
               <div className="grid grid-cols-1 gap-4 md:grid-cols-12">
-                <div className="md:col-span-5">
-                  <label htmlFor="hh-query" className="block text-xs font-medium text-slate-700">
-                    Поисковый запрос
-                  </label>
+                <div ref={suggestBoxRef} className="relative md:col-span-5">
+                  <div className="flex items-center justify-between">
+                    <label htmlFor="hh-query" className="block text-xs font-medium text-slate-700">
+                      Поисковый запрос
+                    </label>
+                    {suggestLoading && (
+                      <span className="text-[11px] text-slate-400">подсказки hh.ru…</span>
+                    )}
+                  </div>
                   <input
                     id="hh-query"
                     type="text"
+                    role="combobox"
+                    aria-autocomplete="list"
+                    aria-expanded={suggestOpen && suggestions.length > 0}
+                    aria-controls="hh-query-suggestions"
+                    autoComplete="off"
                     value={query}
+                    onFocus={() => {
+                      if (suggestions.length > 0) setSuggestOpen(true);
+                    }}
                     onChange={(e) => setQuery(e.target.value)}
-                    placeholder="Например: Frontend разработчик React"
+                    onKeyDown={handleQueryKeyDown}
+                    placeholder="Начните вводить, например: Frontend или Python…"
                     className="mt-1.5 w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
                   />
+
+                  {suggestOpen && suggestions.length > 0 && (
+                    <ul
+                      id="hh-query-suggestions"
+                      role="listbox"
+                      aria-label="Подсказки реальных вакансий и запросов hh.ru"
+                      className="absolute left-0 right-0 z-30 mt-1 max-h-64 overflow-y-auto rounded-md border border-slate-200 bg-white py-1 shadow-lg"
+                    >
+                      {suggestions.map((item, idx) => {
+                        const isActive = idx === activeSuggestIndex;
+                        return (
+                          <li
+                            key={`${item.kind}-${item.text}`}
+                            role="option"
+                            aria-selected={isActive}
+                          >
+                            <button
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                applySuggestion(item.text);
+                              }}
+                              onMouseEnter={() => setActiveSuggestIndex(idx)}
+                              className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                                isActive
+                                  ? 'bg-blue-50 text-blue-900'
+                                  : 'text-slate-800 hover:bg-slate-50'
+                              }`}
+                            >
+                              <span className="truncate font-medium">{item.text}</span>
+                              <span
+                                className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${
+                                  item.kind === 'position'
+                                    ? 'bg-slate-100 text-slate-600'
+                                    : 'bg-blue-50 text-blue-700'
+                                }`}
+                              >
+                                {item.kind === 'position' ? 'Должность' : 'Запрос hh'}
+                              </span>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
                 </div>
 
                 <div className="md:col-span-3">
-                  <label htmlFor="hh-area" className="block text-xs font-medium text-slate-700">
-                    Регион
-                  </label>
-                  <select
-                    id="hh-area"
-                    value={area}
-                    onChange={(e) => setArea(e.target.value)}
-                    className="mt-1.5 w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
-                  >
-                    {HH_AREA_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
+                  <span className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Регионы, области и города
+                  </span>
+                  <RegionTreePicker
+                    areasTree={areasTree}
+                    selectedIds={selectedAreas}
+                    loading={areasLoading}
+                    onChange={(nextIds) => {
+                      setSelectedAreas(nextIds);
+                      logClientAction('ui.hh.regions.change', `Изменён выбор регионов (${nextIds.length} шт.).`, {
+                        category: 'hh',
+                        details: { areaIds: nextIds },
+                      });
+                    }}
+                  />
                 </div>
 
                 <div className="md:col-span-2">
@@ -388,7 +586,7 @@ export function CollectorView({
 
                 <div className="md:col-span-2">
                   <label htmlFor="hh-limit" className="block text-xs font-medium text-slate-700">
-                    Лимит вакансий
+                    Основных вак.
                   </label>
                   <input
                     id="hh-limit"
@@ -411,20 +609,20 @@ export function CollectorView({
                       onChange={(e) => setIncludeSimilar(e.target.checked)}
                       className="h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
                     />
-                    Добавлять похожие вакансии
+                    Искать похожие вакансии (отдельный поиск на hh.ru)
                   </label>
                   {includeSimilar && (
-                    <label className="inline-flex items-center gap-2 text-xs text-slate-600">
-                      <span>Похожих на 1 вакансию:</span>
-                      <select
-                        value={similarPerVacancy}
-                        onChange={(e) => setSimilarPerVacancy(Number(e.target.value))}
-                        className="rounded border border-slate-300 bg-white px-2 py-1 font-mono text-xs tabular-nums"
-                      >
-                        <option value={1}>1</option>
-                        <option value={2}>2</option>
-                        <option value={3}>3</option>
-                      </select>
+                    <label htmlFor="hh-similar-limit" className="inline-flex items-center gap-2 text-xs text-slate-600">
+                      <span>Сколько похожих собрать:</span>
+                      <input
+                        id="hh-similar-limit"
+                        type="number"
+                        min={1}
+                        max={50}
+                        value={similarLimit}
+                        onChange={(e) => setSimilarLimit(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
+                        className="w-16 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-xs tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none"
+                      />
                     </label>
                   )}
                 </div>
@@ -440,7 +638,7 @@ export function CollectorView({
               </div>
 
               <p className="text-xs text-slate-500 leading-relaxed">
-                Публичный поиск через API hh.ru закрыт, поэтому сбор обращается к веб-страницам hh.ru с паузами и без обхода защиты. Если hh.ru запросит капчу или ограничит доступ, сбор сразу остановится, сохранив уже собранные вакансии — остальные можно добавить по ссылкам или вручную.
+                Поиск обращается к веб-выдаче hh.ru с паузами и без обхода защиты. Похожие вакансии ищутся отдельно через подборку похожих hh.ru для найденных вакансий, а все внутренние теги ключевых навыков считываются со страницы каждой вакансии.
               </p>
             </form>
           )}
@@ -462,15 +660,31 @@ export function CollectorView({
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-4">
-                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={urlsIncludeSimilar}
-                    onChange={(e) => setUrlsIncludeSimilar(e.target.checked)}
-                    className="h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
-                  />
-                  Также подтянуть похожие вакансии для загруженных ссылок
-                </label>
+                <div className="flex flex-wrap items-center gap-4">
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={urlsIncludeSimilar}
+                      onChange={(e) => setUrlsIncludeSimilar(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                    />
+                    Также найти похожие вакансии для загруженных ссылок
+                  </label>
+                  {urlsIncludeSimilar && (
+                    <label htmlFor="hh-urls-similar-limit" className="inline-flex items-center gap-2 text-xs text-slate-600">
+                      <span>Сколько похожих собрать:</span>
+                      <input
+                        id="hh-urls-similar-limit"
+                        type="number"
+                        min={1}
+                        max={50}
+                        value={urlsSimilarLimit}
+                        onChange={(e) => setUrlsSimilarLimit(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
+                        className="w-16 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-xs tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none"
+                      />
+                    </label>
+                  )}
+                </div>
 
                 <button
                   type="submit"
@@ -629,7 +843,14 @@ export function CollectorView({
               <select
                 aria-label="Модель Gemini"
                 value={selectedModel}
-                onChange={(e) => setSelectedModel(e.target.value as AllowedGeminiModel)}
+                onChange={(e) => {
+                  const next = e.target.value as AllowedGeminiModel;
+                  setSelectedModel(next);
+                  logClientAction('ui.gemini.model.change', `Выбрана модель Gemini: ${next}.`, {
+                    category: 'gemini',
+                    details: { model: next },
+                  });
+                }}
                 className="rounded border border-slate-300 bg-white px-2 py-1.5 font-mono text-xs text-slate-900"
               >
                 <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
@@ -766,7 +987,47 @@ export function CollectorView({
           </div>
 
           {vacancies.length > 0 && (
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <div
+                role="tablist"
+                aria-label="Режим просмотра собранных вакансий"
+                className="inline-flex items-center gap-1 rounded-md bg-slate-100 p-1"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={vacanciesView === 'all'}
+                  onClick={() => setVacanciesView('all')}
+                  className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    vacanciesView === 'all'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <List className="h-3.5 w-3.5" />
+                  Все вакансии ({vacancies.length})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={vacanciesView === 'compare'}
+                  onClick={() => {
+                    setVacanciesView('compare');
+                    logClientAction('ui.vacancies.view', 'Открыта таблица сравнения обычного поиска и похожих вакансий.', {
+                      details: { primaryCount, similarCount },
+                    });
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    vacanciesView === 'compare'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Columns2 className="h-3.5 w-3.5" />
+                  Обычный и похожие ({primaryCount} / {similarCount})
+                </button>
+              </div>
+
               <button
                 type="button"
                 onClick={onLoadDemo}
@@ -835,12 +1096,14 @@ export function CollectorView({
               </button>
             </div>
           </div>
+        ) : vacanciesView === 'compare' ? (
+          <SimilarComparisonTable vacancies={vacancies} />
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full border-collapse text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
-                  <th className="py-2.5 pl-5 pr-3">Должность и компания</th>
+                  <th className="py-2.5 pl-5 pr-3">Должность, компания и теги hh.ru</th>
                   <th className="px-3 py-2.5 whitespace-nowrap">Источник</th>
                   <th className="px-3 py-2.5 text-right whitespace-nowrap">Теги hh</th>
                   <th className="px-3 py-2.5 text-right whitespace-nowrap">Слова ИИ</th>
@@ -865,11 +1128,11 @@ export function CollectorView({
                             >
                               {isOpen ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
                             </button>
-                            <div className="min-w-0">
+                            <div className="min-w-0 space-y-1">
                               <div className="font-medium text-slate-900" title={v.title}>
                                 {v.title}
                               </div>
-                              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
+                              <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
                                 <span>{v.company}</span>
                                 <span aria-hidden="true">·</span>
                                 <span>{v.area}</span>
@@ -886,19 +1149,55 @@ export function CollectorView({
                                   </>
                                 )}
                               </div>
+
+                              {v.source === 'hh_similar' && (v.similarSourceTitle || v.similarSourceId) && (
+                                <div className="text-[11px] text-blue-700">
+                                  Похожа на: {v.similarSourceTitle || `вакансию #${v.similarSourceId}`}
+                                </div>
+                              )}
+
+                              {v.keySkills.length > 0 && (
+                                <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                                  {v.keySkills.slice(0, 8).map((skill) => (
+                                    <span
+                                      key={skill}
+                                      className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] text-slate-700"
+                                    >
+                                      {skill}
+                                    </span>
+                                  ))}
+                                  {v.keySkills.length > 8 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setExpandedId(isOpen ? null : v.id)}
+                                      className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[11px] text-slate-500 hover:border-slate-300 hover:text-slate-800 cursor-pointer"
+                                    >
+                                      +{v.keySkills.length - 8}
+                                    </button>
+                                  )}
+                                </div>
+                              )}
                             </div>
                           </div>
                         </td>
 
-                        <td className="px-3 py-3 align-middle text-xs text-slate-600 whitespace-nowrap">
-                          {SOURCE_LABELS[v.source]}
+                        <td className="px-3 py-3 align-top text-xs whitespace-nowrap">
+                          <span
+                            className={
+                              v.source === 'hh_similar'
+                                ? 'font-medium text-blue-700'
+                                : 'text-slate-600'
+                            }
+                          >
+                            {SOURCE_LABELS[v.source]}
+                          </span>
                         </td>
 
-                        <td className="px-3 py-3 align-middle text-right font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
+                        <td className="px-3 py-3 align-top text-right font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
                           {v.keySkills.length}
                         </td>
 
-                        <td className="px-3 py-3 align-middle text-right font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
+                        <td className="px-3 py-3 align-top text-right font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
                           {v.extractedKeywords.length}
                         </td>
 

@@ -1,7 +1,33 @@
 import * as cheerio from 'cheerio';
-import type { IncompleteReason, Vacancy, VacancySource } from '../shared/types';
+import fs from 'node:fs';
+import path from 'node:path';
+import { FALLBACK_HH_AREAS_TREE } from '../shared/constants';
+import type {
+  HhAreaNode,
+  HhSuggestion,
+  IncompleteReason,
+  Vacancy,
+  VacancySource,
+} from '../shared/types';
 
 const HH_HOST_REGEX = /^(?:[a-z0-9-]+\.)?hh\.ru$/i;
+
+const WORK_EXPERIENCE_LABELS: Record<string, string> = {
+  noExperience: 'Нет опыта',
+  between1And3: 'От 1 года до 3 лет',
+  between3And6: 'От 3 до 6 лет',
+  moreThan6: 'Более 6 лет',
+};
+
+const CURRENCY_LABELS: Record<string, string> = {
+  RUR: '₽',
+  RUB: '₽',
+  USD: '$',
+  EUR: '€',
+  KZT: '₸',
+  BYR: 'Br',
+  BYN: 'Br',
+};
 
 export interface ValidatedHhUrl {
   ok: true;
@@ -69,6 +95,57 @@ export function extractVacancyIdFromInput(rawInput: string): string | null {
     return validated.vacancyId;
   }
   return null;
+}
+
+export function normalizeAreaIds(areas?: string[], fallbackArea?: string): string[] {
+  const raw = Array.isArray(areas) && areas.length > 0 ? areas : fallbackArea ? [fallbackArea] : [];
+  const cleaned = raw
+    .map((id) => String(id).trim())
+    .filter((id) => /^\d{1,8}$/.test(id));
+  return Array.from(new Set(cleaned));
+}
+
+export function buildHhSearchUrl(params: {
+  query: string;
+  areas?: string[];
+  experience?: string;
+  page?: number;
+  itemsOnPage?: number;
+}): string {
+  const qs = new URLSearchParams();
+  qs.set('text', params.query.trim());
+  const areaIds = normalizeAreaIds(params.areas);
+  for (const id of areaIds) {
+    qs.append('area', id);
+  }
+  if (params.experience && params.experience.trim()) {
+    qs.set('experience', params.experience.trim());
+  }
+  qs.set('page', String(Math.max(0, params.page ?? 0)));
+  qs.set('items_on_page', String(params.itemsOnPage ?? 20));
+  return `https://hh.ru/search/vacancy?${qs.toString()}`;
+}
+
+export function buildHhSimilarSearchUrl(params: {
+  hhId: string;
+  areas?: string[];
+  experience?: string;
+  page?: number;
+  itemsOnPage?: number;
+}): string {
+  const qs = new URLSearchParams();
+  qs.set('from', 'similar_vacancies');
+  qs.set('vacancy_id', params.hhId.trim());
+  const areaIds = normalizeAreaIds(params.areas);
+  for (const id of areaIds) {
+    qs.append('area', id);
+  }
+  if (params.experience && params.experience.trim()) {
+    qs.set('experience', params.experience.trim());
+  }
+  qs.set('page', String(Math.max(0, params.page ?? 0)));
+  qs.set('items_on_page', String(params.itemsOnPage ?? 20));
+  return `https://hh.ru/search/vacancy?${qs.toString()}`;
 }
 
 export interface BlockDetectionResult {
@@ -151,12 +228,28 @@ export function htmlToReadableText(html: string): string {
 }
 
 /**
- * Parses vacancy IDs from an hh.ru search results HTML page.
+ * Parses vacancy IDs from an hh.ru search results HTML page,
+ * prioritizing actual SERP vacancy cards before falling back to generic links/state.
  */
 export function parseHhSearchHtml(html: string): string[] {
   const $ = cheerio.load(html);
-  const ids = new Set<string>();
+  const serpIds = new Set<string>();
 
+  $('[data-qa="vacancy-serp__vacancy"] a[href*="/vacancy/"], a[data-qa="serp-item__title"]').each(
+    (_, el) => {
+      const href = $(el).attr('href') || '';
+      const m = href.match(/\/vacancy\/(\d{5,12})/);
+      if (m) {
+        serpIds.add(m[1]);
+      }
+    },
+  );
+
+  if (serpIds.size > 0) {
+    return Array.from(serpIds);
+  }
+
+  const ids = new Set<string>();
   $('a[href*="/vacancy/"]').each((_, el) => {
     const href = $(el).attr('href') || '';
     const m = href.match(/\/vacancy\/(\d{5,12})/);
@@ -167,8 +260,8 @@ export function parseHhSearchHtml(html: string): string[] {
 
   // Fallback: inspect initial state template JSON if present
   const stateText =
-    $('template#HH-Lux-InitialState').html() ||
-    $('script#HH-Lux-InitialState').html() ||
+    $('template#HH-Lux-InitialState').text() ||
+    $('script#HH-Lux-InitialState').text() ||
     '';
   if (stateText) {
     const matches = stateText.matchAll(/"vacancyId"\s*:\s*(\d{5,12})/g);
@@ -180,14 +273,32 @@ export function parseHhSearchHtml(html: string): string[] {
   return Array.from(ids);
 }
 
+function formatCompensation(comp: Record<string, unknown> | null | undefined): string | undefined {
+  if (!comp || typeof comp !== 'object') return undefined;
+  const fromNum = typeof comp.from === 'number' ? comp.from : undefined;
+  const toNum = typeof comp.to === 'number' ? comp.to : undefined;
+  if (fromNum === undefined && toNum === undefined) return undefined;
+
+  const rawCur = typeof comp.currencyCode === 'string' ? comp.currencyCode : '';
+  const cur = CURRENCY_LABELS[rawCur] || rawCur;
+
+  if (fromNum !== undefined && toNum !== undefined) {
+    return `${fromNum.toLocaleString('ru-RU')} – ${toNum.toLocaleString('ru-RU')} ${cur}`.trim();
+  }
+  if (fromNum !== undefined) {
+    return `от ${fromNum.toLocaleString('ru-RU')} ${cur}`.trim();
+  }
+  return `до ${toNum!.toLocaleString('ru-RU')} ${cur}`.trim();
+}
+
 export interface ParsedVacancyResult {
   vacancy: Vacancy;
   similarIds: string[];
 }
 
 /**
- * Parses an hh.ru vacancy HTML page for title, company, area, experience, full description,
- * all key skill tags, and similar vacancy IDs.
+ * Parses an hh.ru vacancy HTML page for title, company, area, experience, salary,
+ * full description, and ALL internal hh.ru key skill tags (from both HH-Lux-InitialState JSON and DOM).
  */
 export function parseHhVacancyHtml(
   html: string,
@@ -195,69 +306,104 @@ export function parseHhVacancyHtml(
   url: string,
   source: VacancySource,
   similarSourceId?: string,
+  similarSourceTitle?: string,
 ): ParsedVacancyResult | null {
   const $ = cheerio.load(html);
 
-  const title =
-    $('[data-qa="vacancy-title"]').first().text().trim() ||
-    $('h1').first().text().trim() ||
-    $('meta[property="og:title"]').attr('content')?.replace(/\s*—\s*вакансия.*$/i, '').trim() ||
-    '';
+  let stateVac: Record<string, unknown> | null = null;
+  let legacyStateSkills: unknown[] = [];
 
-  const descriptionEl = $('[data-qa="vacancy-description"]').first();
-  const description = descriptionEl.length
-    ? htmlToReadableText(descriptionEl.html() || '')
-    : '';
-
-  if (!title && !description) {
-    return null;
-  }
-
-  const company =
-    $('[data-qa="vacancy-company-name"]').first().text().trim() ||
-    $('[data-qa="bloko-header-2"]').first().text().trim() ||
-    'Не указана';
-
-  const area =
-    $('[data-qa="vacancy-view-location"]').first().text().trim() ||
-    $('[data-qa="vacancy-view-raw-address"]').first().text().split(',')[0]?.trim() ||
-    'Не указан';
-
-  const experience =
-    $('[data-qa="vacancy-experience"]').first().text().trim() || 'Не указан';
-
-  const salary =
-    $('[data-qa="vacancy-salary"]').first().text().replace(/\s+/g, ' ').trim() || undefined;
-
-  const skillSet = new Set<string>();
-  $('[data-qa="skills-element"], [data-qa="bloko-tag__text"], .bloko-tag__section_text').each(
-    (_, el) => {
-      const txt = $(el).text().replace(/\s+/g, ' ').trim();
-      if (txt && txt.length <= 80) {
-        skillSet.add(txt);
-      }
-    },
-  );
-
-  // Also parse embedded JSON state for keySkills if DOM selectors changed
   const initialStateRaw =
     $('template#HH-Lux-InitialState').text() || $('script#HH-Lux-InitialState').text() || '';
   if (initialStateRaw) {
     try {
-      const state = JSON.parse(initialStateRaw);
-      const ks = state?.vacancyView?.keySkills?.keySkill;
-      if (Array.isArray(ks)) {
-        for (const s of ks) {
-          if (typeof s === 'string' && s.trim()) skillSet.add(s.trim());
-          else if (s && typeof s.name === 'string' && s.name.trim()) skillSet.add(s.name.trim());
-        }
+      const state = JSON.parse(initialStateRaw) as Record<string, unknown>;
+      const vacancyView = state?.vacancyView as Record<string, unknown> | undefined;
+      const vacancyFull = vacancyView?.vacancyFull as Record<string, unknown> | undefined;
+      if (vacancyFull?.vacancy && typeof vacancyFull.vacancy === 'object') {
+        stateVac = vacancyFull.vacancy as Record<string, unknown>;
+      }
+      const legacyKs = (vacancyView?.keySkills as Record<string, unknown> | undefined)?.keySkill;
+      if (Array.isArray(legacyKs)) {
+        legacyStateSkills = legacyKs;
       }
     } catch {
       // Ignore non-JSON state
     }
   }
 
-  // Extract similar vacancy IDs from links on the page
+  const stateTitle = typeof stateVac?.name === 'string' ? stateVac.name.trim() : '';
+  const domTitle =
+    $('[data-qa="vacancy-title"]').first().text().trim() ||
+    $('h1').first().text().trim() ||
+    $('meta[property="og:title"]').attr('content')?.replace(/\s*—\s*вакансия.*$/i, '').trim() ||
+    '';
+  const title = stateTitle || domTitle;
+
+  const stateDescHtml = typeof stateVac?.description === 'string' ? stateVac.description : '';
+  const descriptionEl = $('[data-qa="vacancy-description"]').first();
+  const domDescHtml = descriptionEl.length ? descriptionEl.html() || '' : '';
+  const description = htmlToReadableText(domDescHtml || stateDescHtml);
+
+  if (!title && !description) {
+    return null;
+  }
+
+  const stateCompanyObj = stateVac?.company as Record<string, unknown> | undefined;
+  const stateCompany =
+    (typeof stateCompanyObj?.visibleName === 'string' && stateCompanyObj.visibleName.trim()) ||
+    (typeof stateCompanyObj?.name === 'string' && stateCompanyObj.name.trim()) ||
+    '';
+  const company =
+    $('[data-qa="vacancy-company-name"]').first().text().replace(/\u00A0/g, ' ').trim() ||
+    stateCompany ||
+    $('[data-qa="bloko-header-2"]').first().text().trim() ||
+    'Не указана';
+
+  const stateAreaObj = stateVac?.area as Record<string, unknown> | undefined;
+  const stateArea = typeof stateAreaObj?.name === 'string' ? stateAreaObj.name.trim() : '';
+  const domArea =
+    $('[data-qa="vacancy-view-location"]').first().text().trim() ||
+    $('[data-qa="vacancy-view-raw-address"]').first().text().split(',')[0]?.trim() ||
+    '';
+  const area = stateArea || domArea || 'Не указан';
+
+  const stateExpCode = typeof stateVac?.workExperience === 'string' ? stateVac.workExperience : '';
+  const stateExpLabel = WORK_EXPERIENCE_LABELS[stateExpCode] || '';
+  const domExp = $('[data-qa="vacancy-experience"]').first().text().trim();
+  const experience = domExp || stateExpLabel || 'Не указан';
+
+  const domSalary =
+    $('[data-qa="vacancy-salary"]').first().text().replace(/\s+/g, ' ').trim() || undefined;
+  const stateSalary = formatCompensation(
+    stateVac?.compensation as Record<string, unknown> | undefined,
+  );
+  const salary = domSalary || stateSalary;
+
+  // Collect ALL internal hh.ru key skill tags (JSON state + DOM selectors, deduplicated preserving order)
+  const skillSet = new Set<string>();
+  const addSkill = (raw: unknown) => {
+    if (typeof raw === 'string') {
+      const cleaned = raw.replace(/\s+/g, ' ').trim();
+      if (cleaned && cleaned.length <= 100) skillSet.add(cleaned);
+    } else if (raw && typeof raw === 'object' && typeof (raw as Record<string, unknown>).name === 'string') {
+      const cleaned = ((raw as Record<string, unknown>).name as string).replace(/\s+/g, ' ').trim();
+      if (cleaned && cleaned.length <= 100) skillSet.add(cleaned);
+    }
+  };
+
+  if (Array.isArray(stateVac?.keySkills)) {
+    for (const s of stateVac.keySkills) addSkill(s);
+  }
+  for (const s of legacyStateSkills) addSkill(s);
+
+  $('[data-qa="skills-element"], [data-qa="bloko-tag__text"], .bloko-tag__section_text').each(
+    (_, el) => {
+      addSkill($(el).text());
+    },
+  );
+
+  // Extract inline similar vacancy IDs if present in page DOM
   const similarIds = new Set<string>();
   $('a[href*="/vacancy/"]').each((_, el) => {
     const href = $(el).attr('href') || '';
@@ -283,6 +429,7 @@ export function parseHhVacancyHtml(
     analysisStatus: 'pending',
     extractedKeywords: [],
     similarSourceId,
+    similarSourceTitle,
   };
 
   return { vacancy, similarIds: Array.from(similarIds) };
@@ -296,6 +443,7 @@ export function parseHhApiVacancyJson(
   hhId: string,
   source: VacancySource,
   similarSourceId?: string,
+  similarSourceTitle?: string,
 ): Vacancy | null {
   const title = typeof data.name === 'string' ? data.name.trim() : '';
   const descHtml = typeof data.description === 'string' ? data.description : '';
@@ -350,6 +498,7 @@ export function parseHhApiVacancyJson(
     analysisStatus: 'pending',
     extractedKeywords: [],
     similarSourceId,
+    similarSourceTitle,
   };
 }
 
@@ -424,8 +573,7 @@ export async function fetchHhSafe(
 }
 
 /**
- * Fetches full vacancy details (description + all key skills) from hh.ru.
- * Tries individual JSON endpoint first (fast & structured if open), then falls back to HTML page.
+ * Fetches full vacancy details (description + ALL internal hh.ru key skills) directly from hh.ru web page.
  * Stops immediately on captcha or block without bypassing.
  */
 export async function fetchHhVacancyDetails(
@@ -433,6 +581,7 @@ export async function fetchHhVacancyDetails(
   source: VacancySource,
   signal?: AbortSignal,
   similarSourceId?: string,
+  similarSourceTitle?: string,
 ): Promise<{
   vacancy?: Vacancy;
   similarIds: string[];
@@ -440,52 +589,44 @@ export async function fetchHhVacancyDetails(
   error?: string;
 }> {
   const pageUrl = `https://hh.ru/vacancy/${hhId}`;
-  const apiUrl = `https://api.hh.ru/vacancies/${hhId}`;
-
-  // Try individual vacancy API first (note: public search API is closed, individual vacancy JSON may or may not be open)
-  const apiRes = await fetchHhSafe(apiUrl, signal, 'application/json');
-  if (apiRes.block?.blocked && apiRes.block.reason === 'captcha') {
-    return { similarIds: [], block: apiRes.block };
+  const htmlRes = await fetchHhSafe(pageUrl, signal);
+  if (htmlRes.block?.blocked) {
+    return { similarIds: [], block: htmlRes.block };
   }
-
-  let vacancy: Vacancy | null = null;
-  if (apiRes.ok) {
-    try {
-      const parsed = JSON.parse(apiRes.body) as Record<string, unknown>;
-      vacancy = parseHhApiVacancyJson(parsed, hhId, source, similarSourceId);
-    } catch {
-      vacancy = null;
-    }
+  if (!htmlRes.ok) {
+    return { similarIds: [], error: htmlRes.error || `Не удалось загрузить вакансию #${hhId}` };
   }
-
-  // If API didn't yield a full vacancy (or we want HTML fallback), fetch the web page
-  if (!vacancy || !vacancy.description) {
-    const htmlRes = await fetchHhSafe(pageUrl, signal);
-    if (htmlRes.block?.blocked) {
-      return { similarIds: [], block: htmlRes.block };
-    }
-    if (!htmlRes.ok) {
-      return { similarIds: [], error: htmlRes.error || `Не удалось загрузить вакансию #${hhId}` };
-    }
-    const parsedHtml = parseHhVacancyHtml(htmlRes.body, hhId, pageUrl, source, similarSourceId);
-    if (!parsedHtml) {
-      return { similarIds: [], error: `Не удалось разобрать страницу вакансии #${hhId}` };
-    }
-    return { vacancy: parsedHtml.vacancy, similarIds: parsedHtml.similarIds };
+  const parsedHtml = parseHhVacancyHtml(
+    htmlRes.body,
+    hhId,
+    pageUrl,
+    source,
+    similarSourceId,
+    similarSourceTitle,
+  );
+  if (!parsedHtml) {
+    return { similarIds: [], error: `Не удалось разобрать страницу вакансии #${hhId}` };
   }
-
-  return { vacancy, similarIds: [] };
+  return { vacancy: parsedHtml.vacancy, similarIds: parsedHtml.similarIds };
 }
 
 /**
- * Fetches similar vacancy IDs for a given vacancy ID without bypassing any restrictions.
+ * Fetches real similar vacancy IDs using hh.ru's official similar_vacancies search route
+ * (`from=similar_vacancies&vacancy_id=...`), optionally respecting selected areas & experience.
  */
 export async function fetchSimilarVacancyIds(
   hhId: string,
   limit: number,
   signal?: AbortSignal,
+  options?: { areas?: string[]; experience?: string; page?: number },
 ): Promise<{ ids: string[]; block?: BlockDetectionResult }> {
-  const url = `https://hh.ru/search/vacancy?L_is_autosearch=false&clusters=true&enable_snippets=true&similar_to=${encodeURIComponent(hhId)}`;
+  const url = buildHhSimilarSearchUrl({
+    hhId,
+    areas: options?.areas,
+    experience: options?.experience,
+    page: options?.page ?? 0,
+    itemsOnPage: 20,
+  });
   const res = await fetchHhSafe(url, signal);
   if (res.block?.blocked) {
     return { ids: [], block: res.block };
@@ -493,6 +634,196 @@ export async function fetchSimilarVacancyIds(
   if (!res.ok) {
     return { ids: [] };
   }
-  const ids = parseHhSearchHtml(res.body).filter((id) => id !== hhId).slice(0, limit);
+  const ids = parseHhSearchHtml(res.body)
+    .filter((id) => id !== hhId)
+    .slice(0, Math.max(1, limit));
   return { ids };
+}
+
+// --- Live hh.ru Search Suggestions (autocomplete based on real hh.ru positions & search keywords) ---
+
+const suggestCache = new Map<string, { ts: number; items: HhSuggestion[] }>();
+const SUGGEST_TTL_MS = 5 * 60 * 1000;
+
+export async function fetchHhSuggestions(rawText: string): Promise<HhSuggestion[]> {
+  const text = rawText.trim();
+  if (text.length < 2) return [];
+
+  const cacheKey = text.toLowerCase();
+  const cached = suggestCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < SUGGEST_TTL_MS) {
+    return cached.items;
+  }
+
+  const encoded = encodeURIComponent(text);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+
+  try {
+    const [posRes, kwRes] = await Promise.all([
+      fetchHhSafe(
+        `https://api.hh.ru/suggests/positions?text=${encoded}`,
+        controller.signal,
+        'application/json',
+      ).catch(() => null),
+      fetchHhSafe(
+        `https://api.hh.ru/suggests/vacancy_search_keyword?text=${encoded}`,
+        controller.signal,
+        'application/json',
+      ).catch(() => null),
+    ]);
+
+    const seen = new Set<string>();
+    const results: HhSuggestion[] = [];
+
+    const pushItems = (res: SafeFetchResult | null, kind: HhSuggestion['kind'], maxCount: number) => {
+      if (!res?.ok) return;
+      try {
+        const parsed = JSON.parse(res.body) as { items?: Array<{ text?: string }> };
+        if (!Array.isArray(parsed.items)) return;
+        let added = 0;
+        for (const item of parsed.items) {
+          if (added >= maxCount) break;
+          const label = typeof item?.text === 'string' ? item.text.trim() : '';
+          const norm = label.toLowerCase();
+          if (label && !seen.has(norm)) {
+            seen.add(norm);
+            results.push({ text: label, kind });
+            added += 1;
+          }
+        }
+      } catch {
+        // Ignore invalid JSON
+      }
+    };
+
+    pushItems(posRes, 'position', 5);
+    pushItems(kwRes, 'query', 7);
+
+    if (suggestCache.size > 200) {
+      suggestCache.clear();
+    }
+    suggestCache.set(cacheKey, { ts: Date.now(), items: results });
+    return results;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+// --- Official hh.ru Hierarchical Regions Tree (Countries -> Regions/Oblasts -> Cities) ---
+
+const AREAS_CACHE_FILE = path.resolve(process.cwd(), 'data', 'hh-areas-cache.json');
+const AREAS_TTL_MS = 24 * 60 * 60 * 1000;
+let areasMemoryCache: { ts: number; tree: HhAreaNode[] } | null = null;
+
+interface RawHhArea {
+  id?: string | number;
+  parent_id?: string | number | null;
+  name?: string;
+  areas?: RawHhArea[];
+}
+
+function compactAreaTree(rawList: RawHhArea[]): HhAreaNode[] {
+  const mapNode = (node: RawHhArea): HhAreaNode | null => {
+    const id = node?.id !== undefined && node?.id !== null ? String(node.id) : '';
+    const name = typeof node?.name === 'string' ? node.name.trim() : '';
+    if (!id || !name) return null;
+    const children = Array.isArray(node.areas)
+      ? node.areas.map(mapNode).filter((n): n is HhAreaNode => n !== null)
+      : [];
+    // Sort children: major Russian federal cities first if inside Россия (113), otherwise alphabetically
+    if (id === '113') {
+      const priority: Record<string, number> = {
+        '1': 1, // Москва
+        '2': 2, // Санкт-Петербург
+        '2019': 3, // Московская область
+        '145': 4, // Ленинградская область
+      };
+      children.sort((a, b) => {
+        const pa = priority[a.id] ?? 100;
+        const pb = priority[b.id] ?? 100;
+        if (pa !== pb) return pa - pb;
+        return a.name.localeCompare(b.name, 'ru');
+      });
+    } else {
+      children.sort((a, b) => a.name.localeCompare(b.name, 'ru'));
+    }
+
+    return {
+      id,
+      parentId: node.parent_id !== undefined && node.parent_id !== null ? String(node.parent_id) : null,
+      name,
+      areas: children,
+    };
+  };
+
+  const countryPriority: Record<string, number> = {
+    '113': 1, // Россия
+    '16': 2, // Беларусь
+    '40': 3, // Казахстан
+    '28': 4, // Грузия
+    '97': 5, // Узбекистан
+    '1001': 99, // Другие регионы
+  };
+
+  return rawList
+    .map(mapNode)
+    .filter((n): n is HhAreaNode => n !== null)
+    .sort((a, b) => {
+      const pa = countryPriority[a.id] ?? 50;
+      const pb = countryPriority[b.id] ?? 50;
+      if (pa !== pb) return pa - pb;
+      return a.name.localeCompare(b.name, 'ru');
+    });
+}
+
+export async function fetchHhAreasTree(): Promise<{ areas: HhAreaNode[]; source: 'hh_api' | 'cache' | 'fallback' }> {
+  if (areasMemoryCache && Date.now() - areasMemoryCache.ts < AREAS_TTL_MS) {
+    return { areas: areasMemoryCache.tree, source: 'cache' };
+  }
+
+  // Try disk cache first
+  if (fs.existsSync(AREAS_CACHE_FILE)) {
+    try {
+      const stat = fs.statSync(AREAS_CACHE_FILE);
+      if (Date.now() - stat.mtimeMs < AREAS_TTL_MS) {
+        const parsed = JSON.parse(fs.readFileSync(AREAS_CACHE_FILE, 'utf8')) as HhAreaNode[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          areasMemoryCache = { ts: stat.mtimeMs, tree: parsed };
+          return { areas: parsed, source: 'cache' };
+        }
+      }
+    } catch {
+      // Fall through to live fetch
+    }
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetchHhSafe('https://api.hh.ru/areas', controller.signal, 'application/json');
+    if (res.ok) {
+      const raw = JSON.parse(res.body) as RawHhArea[];
+      if (Array.isArray(raw) && raw.length > 0) {
+        const tree = compactAreaTree(raw);
+        areasMemoryCache = { ts: Date.now(), tree };
+        try {
+          const dir = path.dirname(AREAS_CACHE_FILE);
+          if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+          const tmp = `${AREAS_CACHE_FILE}.tmp-${process.pid}-${Date.now()}`;
+          fs.writeFileSync(tmp, JSON.stringify(tree), 'utf8');
+          fs.renameSync(tmp, AREAS_CACHE_FILE);
+        } catch {
+          // Non-fatal disk cache write failure
+        }
+        return { areas: tree, source: 'hh_api' };
+      }
+    }
+  } catch {
+    // Fall back to built-in tree
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  return { areas: FALLBACK_HH_AREAS_TREE, source: 'fallback' };
 }

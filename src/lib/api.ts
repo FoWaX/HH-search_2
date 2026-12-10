@@ -7,6 +7,8 @@ import type {
   GeminiModelHealth,
   GeminiQuotaScope,
   GeminiUsageSnapshot,
+  HhAreaNode,
+  HhSuggestion,
   ManualVacancyPayload,
   SynonymGroup,
   WorkspaceState,
@@ -60,6 +62,23 @@ export async function fetchJobStatus(): Promise<JobStatusResponse> {
 
 export async function stopActiveJob(): Promise<{ ok: boolean; activeJob: ActiveJobState | null }> {
   const res = await fetch('/api/jobs/stop', { method: 'POST' });
+  return handleJson(res);
+}
+
+export async function fetchHhSuggestionsApi(
+  text: string,
+  signal?: AbortSignal,
+): Promise<{ ok: boolean; items: HhSuggestion[] }> {
+  const res = await fetch(`/api/hh/suggest?text=${encodeURIComponent(text)}`, { signal });
+  return handleJson(res);
+}
+
+export async function fetchHhAreasApi(): Promise<{
+  ok: boolean;
+  areas: HhAreaNode[];
+  source: 'hh_api' | 'cache' | 'fallback';
+}> {
+  const res = await fetch('/api/hh/areas');
   return handleJson(res);
 }
 
@@ -168,6 +187,38 @@ export async function resetGeminiUsageApi(
 
 export async function clearAiCacheApi(): Promise<{ ok: boolean; aiCacheCount: number }> {
   const res = await fetch('/api/cache/clear', { method: 'POST' });
+  return handleJson(res);
+}
+
+export interface ActivityLogsResponse {
+  ok: boolean;
+  entries: import('../shared/types').ActivityLogEntry[];
+  total: number;
+  errorCount: number;
+  warnCount: number;
+  logFilePath: string;
+}
+
+export async function fetchActivityLogsApi(params?: {
+  limit?: number;
+  level?: string;
+  category?: string;
+  source?: string;
+  q?: string;
+}): Promise<ActivityLogsResponse> {
+  const qs = new URLSearchParams();
+  if (params?.limit) qs.set('limit', String(params.limit));
+  if (params?.level && params.level !== 'all') qs.set('level', params.level);
+  if (params?.category && params.category !== 'all') qs.set('category', params.category);
+  if (params?.source && params.source !== 'all') qs.set('source', params.source);
+  if (params?.q && params.q.trim()) qs.set('q', params.q.trim());
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await fetch(`/api/logs${suffix}`);
+  return handleJson<ActivityLogsResponse>(res);
+}
+
+export async function clearActivityLogsApi(): Promise<{ ok: boolean }> {
+  const res = await fetch('/api/logs/clear', { method: 'POST' });
   return handleJson(res);
 }
 

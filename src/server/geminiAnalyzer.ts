@@ -63,87 +63,339 @@ export interface ClassifiedGeminiError {
   health: GeminiModelHealth;
   quotaScope?: GeminiQuotaScope;
   message: string;
+  rawDetail: string;
+  httpStatus?: number;
+  apiStatus?: string;
+  quotaIds?: string[];
+  retryAfterSec?: number;
   retryable: boolean;
 }
 
+interface ParsedGoogleErrorDetails {
+  httpStatus?: number;
+  apiStatus?: string;
+  apiMessage?: string;
+  quotaIds: string[];
+  quotaMetrics: string[];
+  quotaValues: string[];
+  retryAfterSec?: number;
+  rawClean: string;
+}
+
+function redactKeyFromText(text: string): string {
+  return text
+    .replace(/AIza[0-9A-Za-z_-]{15,}/g, '[REDACTED_KEY]')
+    .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED]');
+}
+
+function parseDurationSeconds(raw: string): number | undefined {
+  const m = raw.match(/(\d+(?:\.\d+)?)\s*s/i);
+  if (!m) return undefined;
+  const val = Number(m[1]);
+  return Number.isFinite(val) && val > 0 ? Math.ceil(val) : undefined;
+}
+
+function extractGoogleErrorDetails(err: unknown): ParsedGoogleErrorDetails {
+  const errObj = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const rawClean = redactKeyFromText(rawMessage).trim();
+
+  let httpStatus: number | undefined =
+    typeof errObj?.status === 'number'
+      ? errObj.status
+      : typeof errObj?.code === 'number'
+        ? errObj.code
+        : undefined;
+  let apiStatus: string | undefined;
+  let apiMessage: string | undefined;
+  const quotaIds: string[] = [];
+  const quotaMetrics: string[] = [];
+  const quotaValues: string[] = [];
+  let retryAfterSec: number | undefined;
+
+  // Attempt to parse embedded Google JSON payload: {"error": {...}}
+  const jsonStart = rawClean.indexOf('{');
+  const jsonEnd = rawClean.lastIndexOf('}');
+  if (jsonStart >= 0 && jsonEnd > jsonStart) {
+    try {
+      const parsed = JSON.parse(rawClean.slice(jsonStart, jsonEnd + 1)) as {
+        error?: {
+          code?: number;
+          status?: string;
+          message?: string;
+          details?: Array<Record<string, unknown>>;
+        };
+      };
+      const ge = parsed?.error;
+      if (ge && typeof ge === 'object') {
+        if (typeof ge.code === 'number') httpStatus = ge.code;
+        if (typeof ge.status === 'string') apiStatus = ge.status;
+        if (typeof ge.message === 'string') apiMessage = ge.message.trim();
+
+        if (Array.isArray(ge.details)) {
+          for (const d of ge.details) {
+            if (typeof d?.retryDelay === 'string') {
+              retryAfterSec = parseDurationSeconds(d.retryDelay) ?? retryAfterSec;
+            }
+            const violations = d?.violations;
+            if (Array.isArray(violations)) {
+              for (const v of violations) {
+                if (!v || typeof v !== 'object') continue;
+                const rec = v as Record<string, unknown>;
+                if (typeof rec.quotaId === 'string') quotaIds.push(rec.quotaId);
+                if (typeof rec.quotaMetric === 'string') quotaMetrics.push(rec.quotaMetric);
+                if (rec.quotaValue !== undefined) quotaValues.push(String(rec.quotaValue));
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // Fall back to regex inspection below
+    }
+  }
+
+  // Fallback regex extraction when SDK wraps or truncates JSON
+  if (!httpStatus) {
+    const codeMatch = rawClean.match(/\b(400|401|403|404|429|500|502|503|504)\b/);
+    if (codeMatch) httpStatus = Number(codeMatch[1]);
+  }
+  if (!retryAfterSec) {
+    const retryMatch =
+      rawClean.match(/retry\s+in\s+(\d+(?:\.\d+)?)\s*s/i) ||
+      rawClean.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+    if (retryMatch) {
+      const val = Number(retryMatch[1]);
+      if (Number.isFinite(val) && val > 0) retryAfterSec = Math.ceil(val);
+    }
+  }
+  if (quotaIds.length === 0) {
+    const qMatches = rawClean.matchAll(/Generate[A-Za-z0-9_-]*(?:PerMinute|PerDay|FreeTier)[A-Za-z0-9_-]*/g);
+    for (const m of qMatches) {
+      if (!quotaIds.includes(m[0])) quotaIds.push(m[0]);
+    }
+  }
+
+  return {
+    httpStatus,
+    apiStatus,
+    apiMessage,
+    quotaIds,
+    quotaMetrics,
+    quotaValues,
+    retryAfterSec,
+    rawClean: rawClean.slice(0, 600),
+  };
+}
+
+function buildCompactDiagnosticSuffix(parsed: ParsedGoogleErrorDetails): string {
+  const parts: string[] = [];
+  if (parsed.quotaIds.length > 0) {
+    parts.push(`квота: ${parsed.quotaIds.join(', ')}`);
+  }
+  if (parsed.quotaValues.length > 0) {
+    parts.push(`лимит: ${parsed.quotaValues.join('/')}`);
+  }
+  if (parsed.retryAfterSec) {
+    parts.push(`повтор через ~${parsed.retryAfterSec} сек`);
+  }
+  if (parts.length > 0) {
+    return ` [${parts.join('; ')}]`;
+  }
+  const snippet = (parsed.apiMessage || parsed.rawClean).replace(/\s+/g, ' ').trim();
+  if (!snippet || snippet === 'MISSING_API_KEY') return '';
+  return ` [ответ Google: ${snippet.length > 180 ? `${snippet.slice(0, 177)}…` : snippet}]`;
+}
+
 /**
- * Classifies Gemini API errors into clear Russian messages, health states, and stop reasons.
- * Distinguishes daily RPD exhaustion (do not retry) from per-minute RPM throttling (safe to retry after backoff).
+ * Classifies Gemini API errors into accurate Russian messages, health states, and retry guidance.
+ * Accurately separates per-minute (RPM/TPM) from per-day (RPD) 429 responses without mislabeling
+ * generic `free_tier_requests` metrics as daily exhaustion.
  */
 export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
-  const msg = err instanceof Error ? err.message : String(err);
-  const lower = msg.toLowerCase();
+  const parsed = extractGoogleErrorDetails(err);
+  const fullText = [
+    parsed.rawClean,
+    parsed.apiMessage ?? '',
+    parsed.apiStatus ?? '',
+    parsed.quotaIds.join(' '),
+    parsed.quotaMetrics.join(' '),
+  ]
+    .join(' ')
+    .toLowerCase();
+
+  const detailSuffix = buildCompactDiagnosticSuffix(parsed);
 
   if (
-    msg === 'MISSING_API_KEY' ||
-    lower.includes('api_key_invalid') ||
-    lower.includes('permission_denied') ||
-    lower.includes('403') ||
-    lower.includes('401')
+    parsed.rawClean === 'MISSING_API_KEY' ||
+    parsed.httpStatus === 401 ||
+    parsed.httpStatus === 403 ||
+    fullText.includes('api_key_invalid') ||
+    fullText.includes('permission_denied')
   ) {
     return {
       reason: 'missing_api_key',
       health: 'error',
-      message:
-        'Ключ GEMINI_API_KEY не задан или недействителен. Проверьте переменную окружения GEMINI_API_KEY на сервере (или в .env при локальном запуске).',
+      message: `Ключ GEMINI_API_KEY не задан, недействителен или не имеет доступа к модели.${detailSuffix}`,
+      rawDetail: parsed.rawClean,
+      httpStatus: parsed.httpStatus,
+      apiStatus: parsed.apiStatus,
+      retryable: false,
+    };
+  }
+
+  if (parsed.httpStatus === 404 || fullText.includes('not_found')) {
+    return {
+      reason: 'ai_error',
+      health: 'error',
+      message: `Выбранная модель Gemini не найдена или недоступна для этого ключа (404).${detailSuffix}`,
+      rawDetail: parsed.rawClean,
+      httpStatus: 404,
+      apiStatus: parsed.apiStatus ?? 'NOT_FOUND',
       retryable: false,
     };
   }
 
   if (
-    lower.includes('429') ||
-    lower.includes('resource_exhausted') ||
-    lower.includes('quota') ||
-    lower.includes('rate limit')
+    parsed.httpStatus === 429 ||
+    parsed.apiStatus === 'RESOURCE_EXHAUSTED' ||
+    fullText.includes('429') ||
+    fullText.includes('resource_exhausted') ||
+    fullText.includes('quota') ||
+    fullText.includes('rate limit')
   ) {
-    const isDailyExhausted =
-      lower.includes('perday') ||
-      lower.includes('per_day') ||
-      lower.includes('daily') ||
-      lower.includes('limit: 0') ||
-      lower.includes('requestsperday') ||
-      lower.includes('free_tier_requests');
+    const quotaText = `${parsed.quotaIds.join(' ')} ${parsed.apiMessage ?? ''} ${parsed.rawClean}`.toLowerCase();
 
-    if (isDailyExhausted) {
+    const hasExplicitMinute =
+      quotaText.includes('perminute') ||
+      quotaText.includes('per_minute') ||
+      quotaText.includes('per minute') ||
+      quotaText.includes('requestsperminute') ||
+      quotaText.includes('tokensperminute') ||
+      quotaText.includes('inputtokenspermodelperminute') ||
+      /\brpm\b|\btpm\b/.test(quotaText);
+
+    const hasExplicitDay =
+      quotaText.includes('perday') ||
+      quotaText.includes('per_day') ||
+      quotaText.includes('per day') ||
+      quotaText.includes('requestsperday') ||
+      quotaText.includes('daily') ||
+      /\brpd\b/.test(quotaText);
+
+    const hasZeroLimit =
+      quotaText.includes('limit: 0') ||
+      parsed.quotaValues.includes('0');
+
+    // Explicit daily exhaustion (only when not a per-minute limit)
+    if ((hasExplicitDay || hasZeroLimit) && !hasExplicitMinute) {
       return {
         reason: 'ai_quota',
         health: 'quota_exhausted',
         quotaScope: 'daily',
-        message:
-          'Дневной лимит запросов выбранной модели Gemini исчерпан (429 RESOURCE_EXHAUSTED). Повторы остановлены сразу, чтобы не тратить время; переключитесь на другую модель или продолжите после сброса квоты — уже разобранные вакансии сохранены.',
+        message: `Дневной лимит модели Gemini исчерпан (429 RESOURCE_EXHAUSTED). Сброс дневной квоты Google — в 00:00 PT (11:00 МСК зимой / 10:00 МСК летом). Переключитесь на вторую модель или продолжите позже.${detailSuffix}`,
+        rawDetail: parsed.rawClean,
+        httpStatus: 429,
+        apiStatus: parsed.apiStatus ?? 'RESOURCE_EXHAUSTED',
+        quotaIds: parsed.quotaIds.length > 0 ? parsed.quotaIds : undefined,
+        retryAfterSec: parsed.retryAfterSec,
         retryable: false,
       };
     }
 
+    // Explicit per-minute RPM/TPM limit
+    if (hasExplicitMinute) {
+      const waitHint = parsed.retryAfterSec
+        ? ` Подождите ~${parsed.retryAfterSec} сек`
+        : ' Подождите 1–2 минуты';
+      return {
+        reason: 'ai_quota',
+        health: 'rate_limited',
+        quotaScope: 'minute',
+        message: `Достигнут минутный лимит запросов/токенов Gemini API (429 RESOURCE_EXHAUSTED).${waitHint} и повторите, либо увеличьте паузу между пакетами.${detailSuffix}`,
+        rawDetail: parsed.rawClean,
+        httpStatus: 429,
+        apiStatus: parsed.apiStatus ?? 'RESOURCE_EXHAUSTED',
+        quotaIds: parsed.quotaIds.length > 0 ? parsed.quotaIds : undefined,
+        retryAfterSec: parsed.retryAfterSec,
+        retryable: true,
+      };
+    }
+
+    // Ambiguous 429 where Google didn't explicitly state PerDay vs PerMinute:
+    // never falsely declare daily exhaustion; surface exact Google message and allow retry.
     return {
       reason: 'ai_quota',
       health: 'rate_limited',
-      quotaScope: 'minute',
-      message:
-        'Достигнут минутный лимит запросов бесплатного тарифа Gemini API (429 RESOURCE_EXHAUSTED). Подождите 1–2 минуты и нажмите «Повторить неудачные» — уже разобранные вакансии сохранены в кэше.',
+      quotaScope: 'unknown',
+      message: `Превышен лимит Gemini API (429 RESOURCE_EXHAUSTED — Google не уточнил, минутный это или дневной лимит). Подождите 1 минуту и проверьте модель кнопкой «Проверить».${detailSuffix}`,
+      rawDetail: parsed.rawClean,
+      httpStatus: 429,
+      apiStatus: parsed.apiStatus ?? 'RESOURCE_EXHAUSTED',
+      quotaIds: parsed.quotaIds.length > 0 ? parsed.quotaIds : undefined,
+      retryAfterSec: parsed.retryAfterSec,
       retryable: true,
     };
   }
 
   if (
-    lower.includes('503') ||
-    lower.includes('500') ||
-    lower.includes('unavailable') ||
-    lower.includes('timeout') ||
-    lower.includes('fetch failed')
+    parsed.httpStatus === 503 ||
+    parsed.apiStatus === 'UNAVAILABLE' ||
+    fullText.includes('503') ||
+    fullText.includes('high demand') ||
+    fullText.includes('unavailable')
   ) {
     return {
       reason: 'ai_error',
       health: 'error',
-      message: `Временная ошибка соединения с Gemini API: ${msg}`,
+      message: `Серверы Google для выбранной модели временно перегружены (503 UNAVAILABLE). Это сбой на стороне Google — повторите чуть позже или переключитесь на вторую модель.${detailSuffix}`,
+      rawDetail: parsed.rawClean,
+      httpStatus: 503,
+      apiStatus: parsed.apiStatus ?? 'UNAVAILABLE',
+      retryAfterSec: parsed.retryAfterSec,
       retryable: true,
+    };
+  }
+
+  if (
+    parsed.httpStatus === 500 ||
+    parsed.httpStatus === 502 ||
+    parsed.httpStatus === 504 ||
+    fullText.includes('timeout') ||
+    fullText.includes('deadline_exceeded') ||
+    fullText.includes('fetch failed') ||
+    fullText.includes('econnreset')
+  ) {
+    return {
+      reason: 'ai_error',
+      health: 'error',
+      message: `Временная ошибка сети или сервера Google Gemini (${parsed.httpStatus ?? 'сеть'}).${detailSuffix}`,
+      rawDetail: parsed.rawClean,
+      httpStatus: parsed.httpStatus,
+      apiStatus: parsed.apiStatus,
+      retryable: true,
+    };
+  }
+
+  if (parsed.httpStatus === 400 || fullText.includes('invalid_argument')) {
+    return {
+      reason: 'ai_error',
+      health: 'error',
+      message: `Некорректный запрос к Gemini API (400 INVALID_ARGUMENT).${detailSuffix}`,
+      rawDetail: parsed.rawClean,
+      httpStatus: 400,
+      apiStatus: parsed.apiStatus ?? 'INVALID_ARGUMENT',
+      retryable: false,
     };
   }
 
   return {
     reason: 'ai_error',
     health: 'error',
-    message: `Ошибка разбора через Gemini API: ${msg}`,
+    message: `Ошибка разбора через Gemini API.${detailSuffix}`,
+    rawDetail: parsed.rawClean,
+    httpStatus: parsed.httpStatus,
+    apiStatus: parsed.apiStatus,
     retryable: false,
   };
 }
@@ -261,6 +513,11 @@ export async function probeGeminiModel(model: AllowedGeminiModel): Promise<{
   health: GeminiModelHealth;
   quotaScope?: GeminiQuotaScope;
   message: string;
+  rawDetail?: string;
+  httpStatus?: number;
+  apiStatus?: string;
+  quotaIds?: string[];
+  retryAfterSec?: number;
   totalTokens: number;
   consumeRequest: boolean;
 }> {
@@ -300,6 +557,11 @@ export async function probeGeminiModel(model: AllowedGeminiModel): Promise<{
       health: classified.health,
       quotaScope: classified.quotaScope,
       message: classified.message,
+      rawDetail: classified.rawDetail,
+      httpStatus: classified.httpStatus,
+      apiStatus: classified.apiStatus,
+      quotaIds: classified.quotaIds,
+      retryAfterSec: classified.retryAfterSec,
       totalTokens: 0,
       consumeRequest: false,
     };

@@ -6,16 +6,19 @@ import {
   FileCheck2,
   FileSpreadsheet,
   Menu,
+  ScrollText,
   SlidersHorizontal,
   Square,
   X,
 } from 'lucide-react';
+import { ActivityLogView } from './components/ActivityLogView';
 import { CollectorView } from './components/CollectorView';
 import { ExportAndDictionariesView } from './components/ExportAndDictionariesView';
 import { IncompleteBanner } from './components/IncompleteBanner';
 import { ResumeCompareView } from './components/ResumeCompareView';
 import { TitleStatsView } from './components/TitleStatsView';
 import { TwoColumnTableView } from './components/TwoColumnTableView';
+import { installGlobalClientErrorLogging, logClientAction } from './lib/clientLogger';
 import {
   addManualVacancy,
   clearAiCacheApi,
@@ -48,7 +51,7 @@ import type {
   WorkspaceState,
 } from './shared/types';
 
-type SectionId = 'collect' | 'table' | 'resume' | 'titles' | 'export';
+type SectionId = 'collect' | 'table' | 'resume' | 'titles' | 'export' | 'logs';
 
 const SECTION_META: Record<SectionId, { label: string; title: string }> = {
   collect: { label: 'Сбор вакансий', title: 'Сбор вакансий и ИИ-разбор' },
@@ -56,6 +59,7 @@ const SECTION_META: Record<SectionId, { label: string; title: string }> = {
   resume: { label: 'Сравнение с резюме', title: 'Сравнение требований с резюме' },
   titles: { label: 'Названия должностей', title: 'Статистика названий должностей' },
   export: { label: 'Экспорт и словари', title: 'Выгрузка Excel / CSV и словари' },
+  logs: { label: 'Журнал действий', title: 'Журнал действий и диагностики' },
 };
 
 const INITIAL_WORKSPACE: WorkspaceState = {
@@ -99,6 +103,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    installGlobalClientErrorLogging();
+    logClientAction('ui.app.open', 'Пользователь открыл приложение ВакансияРадар.', {
+      details: { viewport: `${window.innerWidth}x${window.innerHeight}` },
+    });
     void refreshBootstrap();
   }, [refreshBootstrap]);
 
@@ -136,6 +144,17 @@ export default function App() {
 
   async function handleStartCollect(payload: CollectRequestPayload) {
     setGlobalError(null);
+    logClientAction('ui.collect.submit', `Нажата кнопка сбора с hh.ru (${payload.mode}).`, {
+      category: 'hh',
+      details: {
+        mode: payload.mode,
+        query: payload.query,
+        areasCount: payload.areas?.length ?? 0,
+        limit: payload.limit,
+        includeSimilar: payload.includeSimilar,
+        similarLimit: payload.similarLimit,
+      },
+    });
     const res = await startHhCollection(payload);
     setActiveJob(res.activeJob);
   }
@@ -164,15 +183,32 @@ export default function App() {
 
   async function handleStartAnalyze(payload: AnalyzeRequestPayload) {
     setGlobalError(null);
+    logClientAction('ui.analyze.submit', `Нажата кнопка запуска ИИ-разбора (${payload.model ?? geminiModel}).`, {
+      category: 'gemini',
+      details: {
+        model: payload.model ?? geminiModel,
+        batchSize: payload.batchSize,
+        delayMs: payload.delayMs,
+        maxRequests: payload.maxRequests,
+        vacancyIdsCount: payload.vacancyIds?.length,
+      },
+    });
     try {
       const res = await startAiAnalysis(payload);
       setActiveJob(res.activeJob);
     } catch (err) {
-      setGlobalError(err instanceof Error ? err.message : 'Не удалось запустить ИИ-разбор.');
+      const msg = err instanceof Error ? err.message : 'Не удалось запустить ИИ-разбор.';
+      setGlobalError(msg);
+      logClientAction('ui.analyze.error', msg, { level: 'error', category: 'gemini', immediate: true });
     }
   }
 
   async function handleStopJob() {
+    logClientAction('ui.job.stop', 'Нажата кнопка «Стоп» для активной задачи.', {
+      level: 'warn',
+      category: 'job',
+      immediate: true,
+    });
     try {
       const res = await stopActiveJob();
       setActiveJob(res.activeJob);
@@ -187,6 +223,10 @@ export default function App() {
   }
 
   async function handleProbeGeminiModel(model: AllowedGeminiModel) {
+    logClientAction('ui.gemini.probe', `Нажата кнопка проверки доступности модели ${model}.`, {
+      category: 'gemini',
+      details: { model },
+    });
     const res = await probeGeminiModelApi(model);
     setGeminiUsage(res.geminiUsage);
     return { ok: res.ok, message: res.message };
@@ -219,10 +259,14 @@ export default function App() {
 
   async function handleAddStopWord(term: string) {
     if (workspace.stopWords.some((w) => normalizeText(w) === normalizeText(term))) return;
+    logClientAction('ui.stopwords.add', `Добавлено стоп-слово: «${term}».`, { category: 'workspace' });
     await handleSaveStopWords([...workspace.stopWords, term]);
   }
 
   async function handleMergeSynonym(aliasTerm: string, canonicalTerm: string) {
+    logClientAction('ui.synonyms.merge', `Склейка синонима «${aliasTerm}» → «${canonicalTerm}».`, {
+      category: 'workspace',
+    });
     const normCanonical = normalizeText(canonicalTerm);
     const existing = workspace.synonymGroups.find(
       (g) => normalizeText(g.canonical) === normCanonical,
@@ -245,6 +289,14 @@ export default function App() {
 
   function handleQuickExportExcel() {
     if (workspace.vacancies.length === 0) return;
+    logClientAction('export.excel.download', `Выгрузка Excel (${workspace.vacancies.length} вак., ${analytics.textKeywords.length} слов, ${analytics.hhTags.length} тегов hh).`, {
+      category: 'export',
+      details: {
+        vacanciesCount: workspace.vacancies.length,
+        textKeywordsCount: analytics.textKeywords.length,
+        hhTagsCount: analytics.hhTags.length,
+      },
+    });
     const bytes = buildExcelWorkbookBytes({
       analytics,
       vacancies: workspace.vacancies,
@@ -296,6 +348,11 @@ export default function App() {
       label: 'Экспорт и словари',
       icon: SlidersHorizontal,
     },
+    {
+      id: 'logs',
+      label: 'Журнал действий',
+      icon: ScrollText,
+    },
   ];
 
   const sidebarContent = (
@@ -325,6 +382,11 @@ export default function App() {
                 type="button"
                 aria-current={active ? 'page' : undefined}
                 onClick={() => {
+                  if (section !== item.id) {
+                    logClientAction('ui.section.change', `Переход в раздел «${item.label}».`, {
+                      details: { from: section, to: item.id },
+                    });
+                  }
                   setSection(item.id);
                   setMobileMenuOpen(false);
                 }}
@@ -533,6 +595,8 @@ export default function App() {
                   onSaveSynonyms={handleSaveSynonyms}
                 />
               )}
+
+              {section === 'logs' && <ActivityLogView />}
             </>
           )}
         </main>

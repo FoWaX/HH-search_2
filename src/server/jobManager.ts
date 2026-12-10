@@ -15,10 +15,12 @@ import {
   resolveGeminiModel,
 } from './geminiAnalyzer';
 import {
+  buildHhSearchUrl,
   extractVacancyIdFromInput,
   fetchHhSafe,
   fetchHhVacancyDetails,
   fetchSimilarVacancyIds,
+  normalizeAreaIds,
   parseHhSearchHtml,
 } from './hhParser';
 import {
@@ -28,6 +30,7 @@ import {
   saveWorkspace,
   setCachedExtraction,
 } from './storage';
+import { appendActivityLog } from './activityLogger';
 
 let activeJob: ActiveJobState | null = null;
 let activeAbortController: AbortController | null = null;
@@ -53,6 +56,13 @@ export function getActiveJob(): ActiveJobState | null {
 
 export function requestStopActiveJob(): ActiveJobState | null {
   if (activeJob && activeJob.status === 'running') {
+    appendActivityLog({
+      category: 'job',
+      level: 'warn',
+      action: 'job.stop.requested',
+      message: `Пользователь нажал «Стоп» для задачи ${activeJob.kind} (${activeJob.completed}/${activeJob.total}).`,
+      details: { jobId: activeJob.id, kind: activeJob.kind, completed: activeJob.completed, total: activeJob.total },
+    });
     activeJob = {
       ...activeJob,
       status: 'stopping',
@@ -114,6 +124,11 @@ export function startCollectionJob(payload: CollectRequestPayload): {
 
   const jobId = `collect-${Date.now()}`;
   const limit = Math.max(1, Math.min(60, Number(payload.limit) || 15));
+  const similarLimit = payload.includeSimilar
+    ? Math.max(1, Math.min(50, Number(payload.similarLimit) || 10))
+    : 0;
+  const initialTotal =
+    (payload.mode === 'urls' ? (payload.urls?.length ?? 0) : limit) + similarLimit;
 
   activeJob = {
     id: jobId,
@@ -121,13 +136,13 @@ export function startCollectionJob(payload: CollectRequestPayload): {
     status: 'running',
     stage: payload.mode === 'search' ? 'Запрос выдачи hh.ru…' : 'Проверка ссылок hh.ru…',
     completed: 0,
-    total: payload.mode === 'urls' ? (payload.urls?.length ?? 0) : limit,
+    total: initialTotal,
     failed: 0,
     fromCache: 0,
     startedAt: new Date().toISOString(),
   };
 
-  void runCollection(payload, limit, controller.signal);
+  void runCollection(payload, limit, similarLimit, controller.signal);
 
   return { started: true, job: activeJob };
 }
@@ -135,43 +150,66 @@ export function startCollectionJob(payload: CollectRequestPayload): {
 async function runCollection(
   payload: CollectRequestPayload,
   limit: number,
+  similarLimit: number,
   signal: AbortSignal,
 ): Promise<void> {
   const startedAt = new Date().toISOString();
-  let collectedCount = 0;
+  let collectedPrimary = 0;
+  let collectedSimilar = 0;
   let failedCount = 0;
-  let expectedCount = limit;
+  let expectedPrimary = limit;
   let stopReason: IncompleteReason | undefined;
   let warningMessage: string | undefined;
 
+  const selectedAreas = normalizeAreaIds(payload.areas, payload.area);
+  const experience = (payload.experience ?? '').trim();
+
+  appendActivityLog({
+    category: 'hh',
+    level: 'info',
+    action: 'hh.collect.start',
+    message:
+      payload.mode === 'urls'
+        ? `Запуск загрузки по ссылкам hh.ru (${payload.urls?.length ?? 0} шт., похожих: ${similarLimit}).`
+        : `Запуск поиска hh.ru по запросу «${payload.query ?? ''}» (лимит: ${limit}, похожих: ${similarLimit}).`,
+    details: {
+      mode: payload.mode,
+      query: payload.query,
+      areas: selectedAreas,
+      experience: experience || 'any',
+      limit,
+      includeSimilar: Boolean(payload.includeSimilar),
+      similarLimit,
+      urlsCount: payload.urls?.length ?? 0,
+    },
+  });
+
   try {
-    const queue: Array<{ hhId: string; source: Vacancy['source']; similarSourceId?: string }> = [];
-    const queuedIds = new Set<string>();
+    const primaryQueue: Array<{ hhId: string; source: Vacancy['source'] }> = [];
+    const seenIds = new Set<string>();
 
     if (payload.mode === 'urls') {
       const rawUrls = payload.urls ?? [];
-      expectedCount = rawUrls.length;
+      expectedPrimary = rawUrls.length;
       for (const raw of rawUrls) {
         const hhId = extractVacancyIdFromInput(raw);
         if (!hhId) {
           failedCount += 1;
           continue;
         }
-        if (!queuedIds.has(hhId)) {
-          queuedIds.add(hhId);
-          queue.push({ hhId, source: 'hh_url' });
+        if (!seenIds.has(hhId)) {
+          seenIds.add(hhId);
+          primaryQueue.push({ hhId, source: 'hh_url' });
         }
       }
 
-      if (queue.length === 0) {
+      if (primaryQueue.length === 0) {
         stopReason = 'partial_urls';
         warningMessage = 'Не найдено ни одной корректной ссылки формата https://hh.ru/vacancy/123456.';
       }
     } else {
       const query = (payload.query ?? '').trim();
-      const area = (payload.area ?? '113').trim();
-      const experience = (payload.experience ?? '').trim();
-      const maxPages = Math.min(4, Math.ceil(limit / 20) + 1);
+      const maxPages = Math.min(5, Math.ceil(limit / 20) + 1);
 
       for (let page = 0; page < maxPages; page += 1) {
         if (signal.aborted) {
@@ -181,51 +219,71 @@ async function runCollection(
         }
 
         if (activeJob) {
-          activeJob.stage = `Загрузка страницы поиска hh.ru (${page + 1})…`;
+          activeJob.stage = `Обычный поиск hh.ru — страница ${page + 1}…`;
         }
 
-        const params = new URLSearchParams();
-        params.set('text', query);
-        if (area) params.set('area', area);
-        if (experience) params.set('experience', experience);
-        params.set('page', String(page));
-        params.set('items_on_page', '20');
-
-        const searchUrl = `https://hh.ru/search/vacancy?${params.toString()}`;
+        const searchUrl = buildHhSearchUrl({
+          query,
+          areas: selectedAreas,
+          experience,
+          page,
+          itemsOnPage: 20,
+        });
         const res = await fetchHhSafe(searchUrl, signal);
 
         if (res.block?.blocked) {
           stopReason = res.block.reason;
           warningMessage = res.block.message;
+          appendActivityLog({
+            category: 'hh',
+            level: 'error',
+            action: 'hh.search.blocked',
+            message: `hh.ru ограничил доступ на странице поиска ${page + 1}: ${res.block.message}`,
+            details: { page: page + 1, status: res.status, reason: res.block.reason, url: searchUrl },
+          });
           break;
         }
 
         if (!res.ok) {
           stopReason = 'network_error';
           warningMessage = `hh.ru вернул ошибку (${res.error || res.status}). Вы можете вставить ссылки или текст вакансий вручную.`;
+          appendActivityLog({
+            category: 'hh',
+            level: 'error',
+            action: 'hh.search.error',
+            message: `Ошибка HTTP при поиске hh.ru (стр. ${page + 1}): ${res.error || res.status}`,
+            details: { page: page + 1, status: res.status, error: res.error, url: searchUrl },
+          });
           break;
         }
 
         const foundIds = parseHhSearchHtml(res.body);
+        appendActivityLog({
+          category: 'hh',
+          level: foundIds.length > 0 ? 'info' : 'warn',
+          action: 'hh.search.page',
+          message: `Страница поиска hh.ru #${page + 1}: найдено ${foundIds.length} вакансий.`,
+          details: { page: page + 1, foundCount: foundIds.length, url: searchUrl },
+        });
         if (foundIds.length === 0) {
           if (page === 0) {
             warningMessage =
-              'На странице поиска hh.ru не найдено ссылок на вакансии (возможно, hh.ru ограничил выдачу или ничего не найдено по запросу). Попробуйте загрузку по ссылкам или ручную вставку.';
+              'На странице поиска hh.ru не найдено ссылок на вакансии (возможно, по выбранному запросу и регионам нет выдачи). Попробуйте расширить регионы или вставить ссылки вручную.';
           }
           break;
         }
 
         for (const id of foundIds) {
-          if (queue.length >= limit) break;
-          if (!queuedIds.has(id)) {
-            queuedIds.add(id);
-            queue.push({ hhId: id, source: 'hh_search' });
+          if (primaryQueue.length >= limit) break;
+          if (!seenIds.has(id)) {
+            seenIds.add(id);
+            primaryQueue.push({ hhId: id, source: 'hh_search' });
           }
         }
 
-        if (queue.length >= limit) break;
+        if (primaryQueue.length >= limit) break;
 
-        const continued = await sleepWithAbort(1400, signal);
+        const continued = await sleepWithAbort(1000, signal);
         if (!continued) {
           stopReason = 'stopped_by_user';
           warningMessage = 'Сбор остановлен пользователем.';
@@ -233,142 +291,230 @@ async function runCollection(
         }
       }
 
-      expectedCount = Math.max(queue.length, collectedCount);
+      expectedPrimary = Math.max(primaryQueue.length, collectedPrimary);
     }
 
+    const totalPlanned = primaryQueue.length + similarLimit;
     if (activeJob) {
-      activeJob.total = Math.max(queue.length, expectedCount);
+      activeJob.total = Math.max(totalPlanned, expectedPrimary);
       activeJob.failed = failedCount;
     }
 
-    const primaryIdsForSimilar: string[] = [];
+    const collectedSeeds: Array<{ hhId: string; title: string }> = [];
 
-    // Fetch full details (description + all key skills) for each queued vacancy
-    for (let i = 0; i < queue.length; i += 1) {
+    // Phase 1: Fetch full details (description + ALL key skills) for primary vacancies
+    for (let i = 0; i < primaryQueue.length; i += 1) {
       if (signal.aborted) {
         stopReason = 'stopped_by_user';
-        warningMessage = `Сбор остановлен пользователем после ${collectedCount} из ${queue.length} вакансий. Все собранные данные сохранены.`;
+        warningMessage = `Сбор остановлен пользователем после ${collectedPrimary} основных вакансий. Все собранные данные сохранены.`;
         break;
       }
 
-      const item = queue[i];
+      const item = primaryQueue[i];
       if (activeJob) {
-        activeJob.stage = `Загрузка вакансии ${i + 1} из ${queue.length} (#${item.hhId})…`;
-        activeJob.total = queue.length;
+        activeJob.stage = `Обычный поиск: загрузка вакансии ${i + 1} из ${primaryQueue.length} (#${item.hhId})…`;
+        activeJob.total = primaryQueue.length + similarLimit;
       }
 
-      const detail = await fetchHhVacancyDetails(item.hhId, item.source, signal, item.similarSourceId);
+      const detail = await fetchHhVacancyDetails(item.hhId, item.source, signal);
       if (detail.block?.blocked) {
         stopReason = detail.block.reason;
-        warningMessage = `${detail.block.message} Собрано ${collectedCount} из ${queue.length}.`;
+        warningMessage = `${detail.block.message} Собрано ${collectedPrimary} основных вакансий.`;
+        appendActivityLog({
+          category: 'hh',
+          level: 'error',
+          action: 'hh.vacancy.blocked',
+          message: `Блокировка/капча при загрузке вакансии #${item.hhId}: ${detail.block.message}`,
+          details: { hhId: item.hhId, reason: detail.block.reason, collectedPrimary },
+        });
         break;
       }
 
       if (detail.vacancy) {
-        // Save immediately after each vacancy so nothing is lost on stop/crash/captcha
         upsertVacanciesIntoWorkspace([detail.vacancy]);
-        collectedCount += 1;
-        if (item.source !== 'hh_similar') {
-          primaryIdsForSimilar.push(item.hhId);
-        }
-
-        // Queue similar vacancies if requested and found on the page
-        if (payload.includeSimilar && item.source !== 'hh_similar') {
-          const perVacancy = Math.max(1, Math.min(5, Number(payload.similarPerVacancy) || 2));
-          let added = 0;
-          for (const simId of detail.similarIds) {
-            if (added >= perVacancy) break;
-            if (!queuedIds.has(simId) && queue.length < 60) {
-              queuedIds.add(simId);
-              queue.push({ hhId: simId, source: 'hh_similar', similarSourceId: item.hhId });
-              added += 1;
-            }
-          }
-        }
+        collectedPrimary += 1;
+        collectedSeeds.push({ hhId: item.hhId, title: detail.vacancy.title });
       } else {
         failedCount += 1;
+        appendActivityLog({
+          category: 'hh',
+          level: 'warn',
+          action: 'hh.vacancy.failed',
+          message: `Не удалось загрузить или распарсить вакансию #${item.hhId}.`,
+          details: { hhId: item.hhId, error: detail.error },
+        });
       }
 
       if (activeJob) {
-        activeJob.completed = collectedCount;
+        activeJob.completed = collectedPrimary + collectedSimilar;
         activeJob.failed = failedCount;
-        activeJob.total = queue.length;
       }
 
-      if (i + 1 < queue.length) {
-        const continued = await sleepWithAbort(1200, signal);
+      if (i + 1 < primaryQueue.length) {
+        const continued = await sleepWithAbort(750, signal);
         if (!continued) {
           stopReason = 'stopped_by_user';
-          warningMessage = `Сбор остановлен пользователем после ${collectedCount} вакансий. Все собранные данные сохранены.`;
+          warningMessage = `Сбор остановлен пользователем после ${collectedPrimary} основных вакансий. Все собранные данные сохранены.`;
           break;
         }
       }
     }
 
-    // If user wanted similar vacancies and HTML pages didn't contain inline similar links, try explicit similar lookup
+    // Phase 2: Dedicated real similar-vacancies search (from=similar_vacancies&vacancy_id=...)
+    // Collects up to exact user-requested `similarLimit` unique similar vacancies across seeds
     if (
       payload.includeSimilar &&
+      similarLimit > 0 &&
       !stopReason &&
       !signal.aborted &&
-      primaryIdsForSimilar.length > 0 &&
-      queue.every((q) => q.source !== 'hh_similar')
+      collectedSeeds.length > 0
     ) {
-      const perVacancy = Math.max(1, Math.min(4, Number(payload.similarPerVacancy) || 2));
-      const seeds = primaryIdsForSimilar.slice(0, 3);
-      for (const seedId of seeds) {
+      const similarCandidates: Array<{ hhId: string; sourceId: string; sourceTitle: string }> = [];
+
+      // Discover similar vacancy IDs from multiple primary seeds until we have enough candidates
+      const maxSeedsToQuery = Math.min(collectedSeeds.length, Math.max(3, Math.ceil(similarLimit / 4)));
+      for (let sIdx = 0; sIdx < maxSeedsToQuery && similarCandidates.length < similarLimit; sIdx += 1) {
         if (signal.aborted) {
           stopReason = 'stopped_by_user';
+          warningMessage = `Сбор остановлен пользователем. Сохранено ${collectedPrimary} основных и ${collectedSimilar} похожих вакансий.`;
           break;
         }
+
+        const seed = collectedSeeds[sIdx];
         if (activeJob) {
-          activeJob.stage = `Поиск похожих вакансий для #${seedId}…`;
+          activeJob.stage = `Поиск похожих вакансий hh.ru на основе «${seed.title.slice(0, 42)}»…`;
         }
-        const simRes = await fetchSimilarVacancyIds(seedId, perVacancy, signal);
+
+        const needed = similarLimit - similarCandidates.length;
+        const simRes = await fetchSimilarVacancyIds(seed.hhId, Math.max(needed + 5, 15), signal, {
+          areas: selectedAreas,
+          experience,
+          page: 0,
+        });
+
         if (simRes.block?.blocked) {
           stopReason = simRes.block.reason;
-          warningMessage = `${simRes.block.message} Основные вакансии (${collectedCount}) сохранены.`;
+          warningMessage = `${simRes.block.message} Основные вакансии (${collectedPrimary}) сохранены.`;
+          appendActivityLog({
+            category: 'hh',
+            level: 'error',
+            action: 'hh.similar.blocked',
+            message: `Блокировка при поиске похожих вакансий для #${seed.hhId}: ${simRes.block.message}`,
+            details: { seedId: seed.hhId, seedTitle: seed.title, reason: simRes.block.reason },
+          });
           break;
         }
+
+        appendActivityLog({
+          category: 'hh',
+          level: 'info',
+          action: 'hh.similar.seed',
+          message: `Похожие на «${seed.title}» (#${seed.hhId}): найдено ${simRes.ids.length} кандидатов.`,
+          details: { seedId: seed.hhId, foundIds: simRes.ids.length, needed },
+        });
+
         for (const simId of simRes.ids) {
-          if (queuedIds.has(simId) || signal.aborted) continue;
-          queuedIds.add(simId);
-          const simDetail = await fetchHhVacancyDetails(simId, 'hh_similar', signal, seedId);
-          if (simDetail.block?.blocked) {
-            stopReason = simDetail.block.reason;
-            warningMessage = `${simDetail.block.message} Уже собрано ${collectedCount} вакансий.`;
+          if (similarCandidates.length >= similarLimit) break;
+          if (!seenIds.has(simId)) {
+            seenIds.add(simId);
+            similarCandidates.push({
+              hhId: simId,
+              sourceId: seed.hhId,
+              sourceTitle: seed.title,
+            });
+          }
+        }
+
+        if (similarCandidates.length < similarLimit && sIdx + 1 < maxSeedsToQuery) {
+          const continued = await sleepWithAbort(900, signal);
+          if (!continued) {
+            stopReason = 'stopped_by_user';
             break;
           }
-          if (simDetail.vacancy) {
-            upsertVacanciesIntoWorkspace([simDetail.vacancy]);
-            collectedCount += 1;
-            if (activeJob) {
-              activeJob.completed = collectedCount;
-              activeJob.total = Math.max(activeJob.total, collectedCount);
+        }
+      }
+
+      // Fetch full details (description + ALL key skills) for each discovered similar vacancy
+      if (!stopReason && !signal.aborted && similarCandidates.length > 0) {
+        const finalTarget = collectedPrimary + similarCandidates.length;
+        if (activeJob) {
+          activeJob.total = Math.max(finalTarget, primaryQueue.length + similarLimit);
+        }
+
+        for (let i = 0; i < similarCandidates.length; i += 1) {
+          if (signal.aborted) {
+            stopReason = 'stopped_by_user';
+            warningMessage = `Сбор остановлен пользователем. Сохранено ${collectedPrimary} основных и ${collectedSimilar} похожих вакансий.`;
+            break;
+          }
+
+          const cand = similarCandidates[i];
+          if (activeJob) {
+            activeJob.stage = `Похожие вакансии: загрузка ${i + 1} из ${similarCandidates.length} (#${cand.hhId})…`;
+          }
+
+          const detail = await fetchHhVacancyDetails(
+            cand.hhId,
+            'hh_similar',
+            signal,
+            cand.sourceId,
+            cand.sourceTitle,
+          );
+
+          if (detail.block?.blocked) {
+            stopReason = detail.block.reason;
+            warningMessage = `${detail.block.message} Сохранено ${collectedPrimary} основных и ${collectedSimilar} похожих вакансий.`;
+            break;
+          }
+
+          if (detail.vacancy) {
+            upsertVacanciesIntoWorkspace([detail.vacancy]);
+            collectedSimilar += 1;
+          } else {
+            failedCount += 1;
+          }
+
+          if (activeJob) {
+            activeJob.completed = collectedPrimary + collectedSimilar;
+            activeJob.failed = failedCount;
+          }
+
+          if (i + 1 < similarCandidates.length) {
+            const continued = await sleepWithAbort(750, signal);
+            if (!continued) {
+              stopReason = 'stopped_by_user';
+              warningMessage = `Сбор остановлен пользователем. Сохранено ${collectedPrimary} основных и ${collectedSimilar} похожих вакансий.`;
+              break;
             }
           }
-          await sleepWithAbort(1200, signal);
         }
-        if (stopReason) break;
       }
     }
 
-    const finalExpected = Math.max(queue.length, expectedCount, collectedCount);
+    const totalCollected = collectedPrimary + collectedSimilar;
+    const finalExpected = Math.max(expectedPrimary + similarLimit, totalCollected);
     const isStopped = stopReason === 'stopped_by_user';
-    const isIncomplete = Boolean(stopReason) || failedCount > 0 || (finalExpected > 0 && collectedCount < finalExpected);
+    const isIncomplete =
+      Boolean(stopReason) || failedCount > 0 || (finalExpected > 0 && totalCollected < finalExpected);
 
     const status: ActiveJobState['status'] = isStopped
       ? 'stopped'
-      : isIncomplete && collectedCount === 0
+      : isIncomplete && totalCollected === 0
         ? 'error'
         : isIncomplete
           ? 'partial'
           : 'completed';
 
+    const summaryParts = [`основных: ${collectedPrimary}`];
+    if (payload.includeSimilar) {
+      summaryParts.push(`похожих: ${collectedSimilar}`);
+    }
+
     const message =
       warningMessage ||
       (failedCount > 0
-        ? `Сбор завершён частично: загружено ${collectedCount}, не удалось загрузить ${failedCount}.`
-        : `Сбор завершён: загружено ${collectedCount} вакансий.`);
+        ? `Сбор завершён частично: загружено ${totalCollected} (${summaryParts.join(', ')}), не удалось загрузить ${failedCount}.`
+        : `Сбор завершён: загружено ${totalCollected} вакансий (${summaryParts.join(', ')}).`);
 
     recordCollectionNotice({
       id: `notice-${Date.now()}`,
@@ -376,9 +522,25 @@ async function runCollection(
       status,
       reason: stopReason || (failedCount > 0 ? 'partial_urls' : undefined),
       message,
-      completedCount: collectedCount,
+      completedCount: totalCollected,
       expectedCount: finalExpected,
       timestamp: new Date().toISOString(),
+    });
+
+    appendActivityLog({
+      category: 'hh',
+      level: status === 'error' ? 'error' : status === 'completed' ? 'info' : 'warn',
+      action: 'hh.collect.finish',
+      message,
+      details: {
+        status,
+        reason: stopReason,
+        collectedPrimary,
+        collectedSimilar,
+        failedCount,
+        expected: finalExpected,
+        areas: selectedAreas,
+      },
     });
 
     if (activeJob) {
@@ -386,7 +548,7 @@ async function runCollection(
         ...activeJob,
         status,
         stage: message,
-        completed: collectedCount,
+        completed: totalCollected,
         total: finalExpected,
         failed: failedCount,
         reason: stopReason,
@@ -396,20 +558,21 @@ async function runCollection(
       };
     }
   } catch (err) {
+    const totalCollected = collectedPrimary + collectedSimilar;
     const isAbort = err instanceof Error && err.name === 'AbortError';
     const reason: IncompleteReason = isAbort ? 'stopped_by_user' : 'network_error';
     const msg = isAbort
-      ? `Сбор остановлен пользователем. Сохранено ${collectedCount} вакансий.`
-      : `Сбой сети при обращении к hh.ru: ${err instanceof Error ? err.message : String(err)}. Сохранено ${collectedCount} вакансий.`;
+      ? `Сбор остановлен пользователем. Сохранено ${totalCollected} вакансий.`
+      : `Сбой сети при обращении к hh.ru: ${err instanceof Error ? err.message : String(err)}. Сохранено ${totalCollected} вакансий.`;
 
     recordCollectionNotice({
       id: `notice-${Date.now()}`,
       kind: 'collection',
-      status: isAbort ? 'stopped' : collectedCount > 0 ? 'partial' : 'error',
+      status: isAbort ? 'stopped' : totalCollected > 0 ? 'partial' : 'error',
       reason,
       message: msg,
-      completedCount: collectedCount,
-      expectedCount: Math.max(expectedCount, collectedCount),
+      completedCount: totalCollected,
+      expectedCount: Math.max(expectedPrimary + similarLimit, totalCollected),
       timestamp: new Date().toISOString(),
     });
 
@@ -418,7 +581,7 @@ async function runCollection(
         ...activeJob,
         status: isAbort ? 'stopped' : 'error',
         stage: msg,
-        completed: collectedCount,
+        completed: totalCollected,
         failed: failedCount,
         reason,
         warningMessage: msg,
@@ -562,6 +725,25 @@ async function runAnalysis(
       const batches = maxRequests !== null ? allBatches.slice(0, maxRequests) : allBatches;
       const skippedByCap = allBatches.length - batches.length;
 
+      appendActivityLog({
+        category: 'gemini',
+        level: 'info',
+        action: 'gemini.analyze.start',
+        message: `Запуск ИИ-разбора (${model}): всего ${targetIds.length} вак., из кэша ${fromCache}, к отправке ${uncached.length} вак. в ${batches.length} пакетах (пауза ${(delayMs / 1000).toFixed(1)}с).`,
+        details: {
+          model,
+          totalTarget: targetIds.length,
+          fromCache,
+          uncached: uncached.length,
+          batchesCount: batches.length,
+          batchSize,
+          delayMs,
+          maxRequests,
+          skippedByCap,
+          forceReanalyze,
+        },
+      });
+
       for (let bIdx = 0; bIdx < batches.length; bIdx += 1) {
         if (signal.aborted) {
           stopReason = 'stopped_by_user';
@@ -577,14 +759,16 @@ async function runAnalysis(
         let batchMap: Map<string, Vacancy['extractedKeywords']> | null = null;
         let lastErrInfo: ReturnType<typeof classifyGeminiError> | null = null;
 
-        // Exponential backoff retry for transient RPM 429 / 503 (never retries daily RPD exhaustion)
+        // Smart retry for transient RPM 429 / 503 (honors Google retryDelay; never retries daily RPD exhaustion)
         for (let attempt = 0; attempt < 3; attempt += 1) {
           if (signal.aborted) {
             stopReason = 'stopped_by_user';
             break;
           }
+          const reqStartedAt = Date.now();
           try {
             const batchResult = await analyzeVacancyBatch(batch, model);
+            const durationMs = Date.now() - reqStartedAt;
             batchMap = batchResult.resultsByVacancyId;
             recordGeminiCallOutcome({
               model,
@@ -592,9 +776,25 @@ async function runAnalysis(
               tokensUsed: batchResult.totalTokens,
               consumeRequest: true,
             });
+            appendActivityLog({
+              category: 'gemini',
+              level: 'info',
+              action: 'gemini.batch.ok',
+              message: `Пакет ${bIdx + 1}/${batches.length} (${model}) разобран за ${(durationMs / 1000).toFixed(1)}с: ${batch.length} вак., ${batchResult.totalTokens} токенов.`,
+              details: {
+                model,
+                batchIndex: bIdx + 1,
+                batchesTotal: batches.length,
+                vacancyIds: batch.map((v) => v.id),
+                attempt: attempt + 1,
+                totalTokens: batchResult.totalTokens,
+                durationMs,
+              },
+            });
             lastErrInfo = null;
             break;
           } catch (err) {
+            const durationMs = Date.now() - reqStartedAt;
             lastErrInfo = classifyGeminiError(err);
             recordGeminiCallOutcome({
               model,
@@ -603,12 +803,34 @@ async function runAnalysis(
               errorMessage: lastErrInfo.message,
               consumeRequest: false,
             });
+            appendActivityLog({
+              category: 'gemini',
+              level: lastErrInfo.retryable && attempt < 2 ? 'warn' : 'error',
+              action: 'gemini.batch.error',
+              message: `Ошибка Gemini (${model}) на пакете ${bIdx + 1}/${batches.length}, попытка ${attempt + 1}/3: ${lastErrInfo.message}`,
+              details: {
+                model,
+                batchIndex: bIdx + 1,
+                attempt: attempt + 1,
+                durationMs,
+                httpStatus: lastErrInfo.httpStatus,
+                apiStatus: lastErrInfo.apiStatus,
+                health: lastErrInfo.health,
+                quotaScope: lastErrInfo.quotaScope,
+                quotaIds: lastErrInfo.quotaIds,
+                retryAfterSec: lastErrInfo.retryAfterSec,
+                retryable: lastErrInfo.retryable,
+                rawDetail: lastErrInfo.rawDetail,
+              },
+            });
             if (!lastErrInfo.retryable || attempt === 2) {
               break;
             }
-            const backoffMs = (attempt + 1) * 7500;
+            const backoffMs = lastErrInfo.retryAfterSec
+              ? Math.min(65000, Math.max(5000, (lastErrInfo.retryAfterSec + 2) * 1000))
+              : (attempt + 1) * 7500;
             if (activeJob) {
-              activeJob.stage = `Пауза ${Math.round(backoffMs / 1000)} сек перед повтором пакета ${bIdx + 1} (лимит/сеть)…`;
+              activeJob.stage = `Пауза ${Math.round(backoffMs / 1000)} сек перед повтором пакета ${bIdx + 1} (${lastErrInfo.httpStatus ?? 'временный сбой'})…`;
             }
             const waited = await sleepWithAbort(backoffMs, signal);
             if (!waited) {
@@ -721,6 +943,22 @@ async function runAnalysis(
       completedCount: completed,
       expectedCount: total,
       timestamp: new Date().toISOString(),
+    });
+
+    appendActivityLog({
+      category: 'gemini',
+      level: status === 'error' ? 'error' : status === 'completed' ? 'info' : 'warn',
+      action: 'gemini.analyze.finish',
+      message,
+      details: {
+        model,
+        status,
+        reason: stopReason,
+        completed,
+        total,
+        failed,
+        fromCache,
+      },
     });
 
     if (activeJob) {
