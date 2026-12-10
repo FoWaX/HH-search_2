@@ -10,6 +10,7 @@ import type {
   GeminiUsageSnapshot,
   WorkspaceState,
 } from '../shared/types';
+import { appendActivityLog } from './activityLogger';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const WORKSPACE_FILE = path.resolve(DATA_DIR, 'workspace.json');
@@ -56,11 +57,14 @@ function ensureDataDir(): void {
   }
 }
 
-function writeJsonAtomic(filePath: string, data: unknown): void {
-  ensureDataDir();
-  // Ensure strict confinement inside DATA_DIR
+function writeJsonAtomic(filePath: string, data: unknown, allowedBaseDir = DATA_DIR): void {
+  const baseDir = path.resolve(allowedBaseDir);
+  if (!fs.existsSync(baseDir)) {
+    fs.mkdirSync(baseDir, { recursive: true });
+  }
+  // Ensure strict confinement inside baseDir
   const resolved = path.resolve(filePath);
-  if (!resolved.startsWith(DATA_DIR + path.sep)) {
+  if (!resolved.startsWith(baseDir + path.sep)) {
     throw new Error('Недопустимый путь для записи локального файла.');
   }
   const tmpPath = `${resolved}.tmp-${process.pid}-${Date.now()}`;
@@ -76,43 +80,108 @@ export function createEmptyWorkspace(): WorkspaceState {
     synonymGroups: DEFAULT_SYNONYM_GROUPS.map((g) => ({ ...g, aliases: [...g.aliases] })),
     lastCollectionNotice: null,
     lastAnalysisNotice: null,
+    corruptionWarning: null,
     updatedAt: new Date().toISOString(),
   };
 }
 
-export function loadWorkspace(): WorkspaceState {
-  ensureDataDir();
-  if (!fs.existsSync(WORKSPACE_FILE)) {
+function backupCorruptedWorkspaceFile(resolvedFile: string): string {
+  const dir = path.dirname(resolvedFile);
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  let backupName = `workspace.corrupted-${stamp}.json`;
+  let backupPath = path.resolve(dir, backupName);
+  let counter = 1;
+  while (fs.existsSync(backupPath)) {
+    backupName = `workspace.corrupted-${stamp}-${counter}.json`;
+    backupPath = path.resolve(dir, backupName);
+    counter += 1;
+  }
+  if (!backupPath.startsWith(path.resolve(dir) + path.sep)) {
+    throw new Error('Недопустимый путь для резервной копии.');
+  }
+  fs.copyFileSync(resolvedFile, backupPath);
+  return backupName;
+}
+
+export function loadWorkspace(workspaceFilePath = WORKSPACE_FILE): WorkspaceState {
+  const resolvedFile = path.resolve(workspaceFilePath);
+  const dir = path.dirname(resolvedFile);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  if (!fs.existsSync(resolvedFile)) {
     const empty = createEmptyWorkspace();
-    writeJsonAtomic(WORKSPACE_FILE, empty);
+    writeJsonAtomic(resolvedFile, empty, dir);
     return empty;
   }
 
   try {
-    const raw = fs.readFileSync(WORKSPACE_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<WorkspaceState>;
+    const raw = fs.readFileSync(resolvedFile, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('workspace.json не является JSON-объектом');
+    }
+    const obj = parsed as Partial<WorkspaceState>;
     return {
-      vacancies: Array.isArray(parsed.vacancies) ? parsed.vacancies : [],
-      resumeText: typeof parsed.resumeText === 'string' ? parsed.resumeText : '',
-      stopWords: Array.isArray(parsed.stopWords) ? parsed.stopWords : [...DEFAULT_STOP_WORDS],
-      synonymGroups: Array.isArray(parsed.synonymGroups)
-        ? parsed.synonymGroups
+      vacancies: Array.isArray(obj.vacancies) ? obj.vacancies : [],
+      resumeText: typeof obj.resumeText === 'string' ? obj.resumeText : '',
+      stopWords: Array.isArray(obj.stopWords) ? obj.stopWords : [...DEFAULT_STOP_WORDS],
+      synonymGroups: Array.isArray(obj.synonymGroups)
+        ? obj.synonymGroups
         : DEFAULT_SYNONYM_GROUPS.map((g) => ({ ...g, aliases: [...g.aliases] })),
-      lastCollectionNotice: parsed.lastCollectionNotice ?? null,
-      lastAnalysisNotice: parsed.lastAnalysisNotice ?? null,
-      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+      lastCollectionNotice: obj.lastCollectionNotice ?? null,
+      lastAnalysisNotice: obj.lastAnalysisNotice ?? null,
+      corruptionWarning:
+        obj.corruptionWarning &&
+        typeof obj.corruptionWarning.backupFileName === 'string' &&
+        typeof obj.corruptionWarning.message === 'string'
+          ? obj.corruptionWarning
+          : null,
+      updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : new Date().toISOString(),
     };
-  } catch {
-    return createEmptyWorkspace();
+  } catch (err) {
+    let backupFileName = '';
+    try {
+      backupFileName = backupCorruptedWorkspaceFile(resolvedFile);
+    } catch {
+      backupFileName = 'не удалось создать копию';
+    }
+
+    const message = `Файл workspace.json был повреждён и не смог открыться. Исходный файл сохранён как резервная копия data/${backupFileName}, открыта чистая рабочая область.`;
+    appendActivityLog({
+      category: 'workspace',
+      level: 'error',
+      action: 'workspace.corrupted.backup',
+      message,
+      details: {
+        backupFileName,
+        error: err instanceof Error ? err.message : String(err),
+      },
+    });
+
+    const recovered: WorkspaceState = {
+      ...createEmptyWorkspace(),
+      corruptionWarning: {
+        backupFileName,
+        message,
+      },
+    };
+    try {
+      writeJsonAtomic(resolvedFile, recovered, dir);
+    } catch {
+      // Return recovered workspace even if disk write fails
+    }
+    return recovered;
   }
 }
 
-export function saveWorkspace(state: WorkspaceState): WorkspaceState {
+export function saveWorkspace(state: WorkspaceState, workspaceFilePath = WORKSPACE_FILE): WorkspaceState {
+  const resolvedFile = path.resolve(workspaceFilePath);
   const next: WorkspaceState = {
     ...state,
     updatedAt: new Date().toISOString(),
   };
-  writeJsonAtomic(WORKSPACE_FILE, next);
+  writeJsonAtomic(resolvedFile, next, path.dirname(resolvedFile));
   return next;
 }
 
@@ -170,10 +239,19 @@ export function clearAiCache(): void {
   saveAiCache({});
 }
 
-// --- Gemini per-model usage & availability tracking ---
+// --- Gemini per-model usage & availability tracking (daily reset at 00:00 America/Los_Angeles PT) ---
 
-function getCurrentUtcDateString(now = new Date()): string {
-  return now.toISOString().slice(0, 10);
+export function getCurrentPacificDateString(now = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(now);
+  const year = parts.find((p) => p.type === 'year')?.value ?? '1970';
+  const month = parts.find((p) => p.type === 'month')?.value ?? '01';
+  const day = parts.find((p) => p.type === 'day')?.value ?? '01';
+  return `${year}-${month}-${day}`;
 }
 
 function createFreshModelUsage(model: AllowedGeminiModel, dailyLimit?: number): StoredModelUsage {
@@ -189,14 +267,21 @@ function createFreshModelUsage(model: AllowedGeminiModel, dailyLimit?: number): 
   };
 }
 
-function loadStoredGeminiUsage(now = new Date()): StoredGeminiUsage {
-  ensureDataDir();
-  const todayUtc = getCurrentUtcDateString(now);
+function loadStoredGeminiUsage(
+  now = new Date(),
+  usageFilePath = GEMINI_USAGE_FILE,
+): StoredGeminiUsage {
+  const resolvedFile = path.resolve(usageFilePath);
+  const dir = path.dirname(resolvedFile);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const todayPt = getCurrentPacificDateString(now);
   let parsed: Partial<StoredGeminiUsage> | null = null;
 
-  if (fs.existsSync(GEMINI_USAGE_FILE)) {
+  if (fs.existsSync(resolvedFile)) {
     try {
-      const raw = fs.readFileSync(GEMINI_USAGE_FILE, 'utf8');
+      const raw = fs.readFileSync(resolvedFile, 'utf8');
       const obj = JSON.parse(raw);
       if (obj && typeof obj === 'object') {
         parsed = obj as Partial<StoredGeminiUsage>;
@@ -206,7 +291,7 @@ function loadStoredGeminiUsage(now = new Date()): StoredGeminiUsage {
     }
   }
 
-  const sameDay = parsed?.usageDateUtc === todayUtc;
+  const sameDay = parsed?.usageDateUtc === todayPt;
   const models = {} as Record<AllowedGeminiModel, StoredModelUsage>;
   const cutoffMs = now.getTime() - 60_000;
 
@@ -236,13 +321,17 @@ function loadStoredGeminiUsage(now = new Date()): StoredGeminiUsage {
   }
 
   return {
-    usageDateUtc: todayUtc,
+    usageDateUtc: todayPt,
     models,
   };
 }
 
-function saveStoredGeminiUsage(usage: StoredGeminiUsage): void {
-  writeJsonAtomic(GEMINI_USAGE_FILE, usage);
+function saveStoredGeminiUsage(
+  usage: StoredGeminiUsage,
+  usageFilePath = GEMINI_USAGE_FILE,
+): void {
+  const resolvedFile = path.resolve(usageFilePath);
+  writeJsonAtomic(resolvedFile, usage, path.dirname(resolvedFile));
 }
 
 function toPublicModelUsage(
@@ -269,8 +358,11 @@ function toPublicModelUsage(
   };
 }
 
-export function getGeminiUsageSnapshot(now = new Date()): GeminiUsageSnapshot {
-  const stored = loadStoredGeminiUsage(now);
+export function getGeminiUsageSnapshot(
+  now = new Date(),
+  usageFilePath = GEMINI_USAGE_FILE,
+): GeminiUsageSnapshot {
+  const stored = loadStoredGeminiUsage(now, usageFilePath);
   const nowMs = now.getTime();
   return {
     usageDateUtc: stored.usageDateUtc,
@@ -292,10 +384,13 @@ export function recordGeminiCallOutcome(params: {
   quotaScope?: GeminiQuotaScope;
   errorMessage?: string;
   consumeRequest?: boolean;
+  now?: Date;
+  usageFilePath?: string;
 }): GeminiUsageSnapshot {
-  const now = new Date();
+  const now = params.now ?? new Date();
+  const usageFilePath = params.usageFilePath ?? GEMINI_USAGE_FILE;
   const nowMs = now.getTime();
-  const stored = loadStoredGeminiUsage(now);
+  const stored = loadStoredGeminiUsage(now, usageFilePath);
   const entry = stored.models[params.model];
 
   if (params.consumeRequest !== false) {
@@ -313,8 +408,8 @@ export function recordGeminiCallOutcome(params: {
   entry.lastCheckedAt = now.toISOString();
   entry.lastError = params.status === 'ok' ? undefined : params.errorMessage;
 
-  saveStoredGeminiUsage(stored);
-  return getGeminiUsageSnapshot(now);
+  saveStoredGeminiUsage(stored, usageFilePath);
+  return getGeminiUsageSnapshot(now, usageFilePath);
 }
 
 export function updateGeminiModelLimits(

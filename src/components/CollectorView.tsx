@@ -22,6 +22,7 @@ import { logClientAction } from '../lib/clientLogger';
 import {
   HH_EXPERIENCE_OPTIONS,
   KEYWORD_GROUP_LABELS,
+  MAX_DESCRIPTION_CHARS,
   REQUIREMENT_LEVEL_LABELS,
 } from '../shared/constants';
 import type {
@@ -131,7 +132,7 @@ export function CollectorView({
   const [selectedModel, setSelectedModel] = useState<AllowedGeminiModel>(
     geminiModel === 'gemini-3.5-flash-lite' ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen',
   );
-  const [batchSize, setBatchSize] = useState(3);
+  const [batchSize, setBatchSize] = useState(6);
   const [delaySec, setDelaySec] = useState(4.5);
   const [estimate, setEstimate] = useState<AnalysisEstimate | null>(null);
   const [probingModel, setProbingModel] = useState<AllowedGeminiModel | null>(null);
@@ -141,6 +142,7 @@ export function CollectorView({
   const [vacanciesView, setVacanciesView] = useState<VacanciesListView>('all');
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [pendingCollectPayload, setPendingCollectPayload] = useState<CollectRequestPayload | null>(null);
 
   const isBusy = Boolean(activeJob && (activeJob.status === 'running' || activeJob.status === 'stopping'));
   const pendingOrFailedCount = analytics.pendingVacancies + analytics.failedVacancies;
@@ -297,6 +299,17 @@ export function CollectorView({
     }
   }
 
+  async function executeCollect(payload: CollectRequestPayload) {
+    setFormError(null);
+    setFormSuccess(null);
+    setPendingCollectPayload(null);
+    try {
+      await onStartCollect(payload);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Не удалось запустить сбор.');
+    }
+  }
+
   async function handleSearchSubmit(e: FormEvent) {
     e.preventDefault();
     setFormError(null);
@@ -306,19 +319,20 @@ export function CollectorView({
       setFormError('Введите поисковый запрос, например: «Frontend разработчик» или «Аналитик данных».');
       return;
     }
-    try {
-      await onStartCollect({
-        mode: 'search',
-        query: query.trim(),
-        areas: selectedAreas,
-        experience,
-        limit: Math.max(1, Math.min(50, limit || 10)),
-        includeSimilar,
-        similarLimit: includeSimilar ? Math.max(1, Math.min(50, similarLimit || 10)) : 0,
-      });
-    } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Не удалось запустить сбор.');
+    const payload: CollectRequestPayload = {
+      mode: 'search',
+      query: query.trim(),
+      areas: selectedAreas,
+      experience,
+      limit: Math.max(1, Math.min(50, limit || 10)),
+      includeSimilar,
+      similarLimit: includeSimilar ? Math.max(1, Math.min(50, similarLimit || 10)) : 0,
+    };
+    if (vacancies.length > 0) {
+      setPendingCollectPayload(payload);
+      return;
     }
+    await executeCollect(payload);
   }
 
   async function handleUrlsSubmit(e: FormEvent) {
@@ -333,17 +347,18 @@ export function CollectorView({
       setFormError('Вставьте хотя бы одну ссылку формата https://hh.ru/vacancy/123456 или ID вакансии.');
       return;
     }
-    try {
-      await onStartCollect({
-        mode: 'urls',
-        urls,
-        areas: selectedAreas,
-        includeSimilar: urlsIncludeSimilar,
-        similarLimit: urlsIncludeSimilar ? Math.max(1, Math.min(50, urlsSimilarLimit || 6)) : 0,
-      });
-    } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Не удалось запустить загрузку по ссылкам.');
+    const payload: CollectRequestPayload = {
+      mode: 'urls',
+      urls,
+      areas: selectedAreas,
+      includeSimilar: urlsIncludeSimilar,
+      similarLimit: urlsIncludeSimilar ? Math.max(1, Math.min(50, urlsSimilarLimit || 6)) : 0,
+    };
+    if (vacancies.length > 0) {
+      setPendingCollectPayload(payload);
+      return;
     }
+    await executeCollect(payload);
   }
 
   async function handleManualSubmit(e: FormEvent) {
@@ -469,6 +484,42 @@ export function CollectorView({
           {formSuccess && (
             <div role="status" className="mb-4 rounded-md border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-800">
               {formSuccess}
+            </div>
+          )}
+          {pendingCollectPayload && (
+            <div
+              role="region"
+              aria-label="Подтверждение режима нового сбора"
+              className="mb-4 rounded-md border border-blue-200 bg-blue-50/80 px-4 py-3 text-xs text-slate-900"
+            >
+              <p className="font-medium">
+                В рабочей области уже есть {vacancies.length} вакансий. Что сделать перед новым сбором?
+              </p>
+              <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => void executeCollect({ ...pendingCollectPayload, replaceExisting: true })}
+                  className="rounded-md bg-blue-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                >
+                  Заменить текущую выборку
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => void executeCollect({ ...pendingCollectPayload, replaceExisting: false })}
+                  className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                >
+                  Добавить к текущей выборке
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingCollectPayload(null)}
+                  className="rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-200/60 whitespace-nowrap cursor-pointer"
+                >
+                  Отмена
+                </button>
+              </div>
             </div>
           )}
 
@@ -869,8 +920,11 @@ export function CollectorView({
                 <option value={1}>1 вак.</option>
                 <option value={2}>2 вак.</option>
                 <option value={3}>3 вак.</option>
-                <option value={4}>4 вак.</option>
                 <option value={5}>5 вак.</option>
+                <option value={6}>6 вак.</option>
+                <option value={8}>8 вак.</option>
+                <option value={10}>10 вак.</option>
+                <option value={12}>12 вак.</option>
               </select>
             </label>
 
@@ -1215,6 +1269,14 @@ export function CollectorView({
                               Ошибка разбора
                             </span>
                           )}
+                          {(v.descriptionTruncated || v.description.length > MAX_DESCRIPTION_CHARS) && (
+                            <div
+                              className="mt-0.5 text-[11px] font-medium text-amber-700"
+                              title={`Исходная длина описания: ${(v.truncatedFromChars ?? v.description.length).toLocaleString('ru-RU')} симв. При ИИ-разборе передаются первые ${MAX_DESCRIPTION_CHARS.toLocaleString('ru-RU')} символов.`}
+                            >
+                              Обрезано до {MAX_DESCRIPTION_CHARS.toLocaleString('ru-RU')} симв.
+                            </div>
+                          )}
                         </td>
 
                         <td className="py-3 pl-3 pr-5 align-middle text-right whitespace-nowrap">
@@ -1265,6 +1327,11 @@ export function CollectorView({
                             {v.analysisError && (
                               <p className="font-medium text-red-700">
                                 Причина ошибки ИИ-разбора: {v.analysisError}
+                              </p>
+                            )}
+                            {(v.descriptionTruncated || v.description.length > MAX_DESCRIPTION_CHARS) && (
+                              <p className="font-medium text-amber-800">
+                                Внимание: описание содержит {(v.truncatedFromChars ?? v.description.length).toLocaleString('ru-RU')} символов — при отправке в Gemini передаются первые {MAX_DESCRIPTION_CHARS.toLocaleString('ru-RU')} символов.
                               </p>
                             )}
 

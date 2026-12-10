@@ -121,7 +121,7 @@ export function buildExcelWorkbookBytes(params: {
   const wb = XLSX.utils.book_new();
 
   // Sheet 1: Two-column comparative view
-  const twoColData = [
+  const twoColData: Array<Array<string | number>> = [
     [
       'Слово / фраза из описания',
       'Группа',
@@ -143,14 +143,14 @@ export function buildExcelWorkbookBytes(params: {
     twoColData.push([
       kw ? sanitizeSpreadsheetCell(kw.term) : '',
       kw ? KEYWORD_GROUP_LABELS[kw.group] : '',
-      kw ? String(kw.requiredCount) : '',
-      kw ? String(kw.plusCount) : '',
-      kw ? String(kw.vacancyCount) : '',
-      kw ? String(kw.vacancyShare) : '',
+      kw ? kw.requiredCount : '',
+      kw ? kw.plusCount : '',
+      kw ? kw.vacancyCount : '',
+      kw ? kw.vacancyShare : '',
       kw ? (kw.inResume ? 'Да' : 'Нет') : '',
       tag ? sanitizeSpreadsheetCell(tag.tag) : '',
-      tag ? String(tag.vacancyCount) : '',
-      tag ? String(tag.vacancyShare) : '',
+      tag ? tag.vacancyCount : '',
+      tag ? tag.vacancyShare : '',
       tag ? (tag.inResume ? 'Да' : 'Нет') : '',
     ]);
   }

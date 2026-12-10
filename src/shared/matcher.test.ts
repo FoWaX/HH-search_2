@@ -61,3 +61,27 @@ test('Cyrillic phrases normalize ё/е and respect word boundaries', () => {
   // "тест" must NOT falsely match inside "аттестация"
   assert.equal(matchTermInResume('тест', resume).matched, false);
 });
+
+test('Item 12: matches Python in Python3, .NET in ASP.NET, and Russian word forms without false Java/JavaScript matches', () => {
+  assert.equal(matchTermInResume('Python', 'Бэкенд-разработка на Python3 и FastAPI.').matched, true);
+  assert.equal(matchTermInResume('Python', 'Скрипты на Python3.11 для ETL.').matched, true);
+  assert.equal(matchTermInResume('.NET', 'Коммерческий опыт с ASP.NET Core и EF Core.').matched, true);
+  assert.equal(matchTermInResume('.NET', 'Настройка сети my.network и DNS.').matched, false);
+
+  assert.equal(
+    matchTermInResume('управление командой', 'Управлял командой из 6 инженеров, проводил 1-on-1.').matched,
+    true,
+  );
+  assert.equal(
+    matchTermInResume('оптимизация производительности', 'Оптимизировал производительность PostgreSQL на 40%.').matched,
+    true,
+  );
+  assert.equal(
+    matchTermInResume('разработка интерфейсов', 'Разрабатывал интерфейсы для личного кабинета.').matched,
+    true,
+  );
+
+  // Strict non-regression: Java must still NOT match JavaScript
+  assert.equal(matchTermInResume('Java', 'Опыт разработки на JavaScript и Python3.').matched, false);
+});
+

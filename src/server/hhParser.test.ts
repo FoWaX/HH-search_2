@@ -75,6 +75,32 @@ test('detectHhBlockOrCaptcha stops cleanly on captcha, 403, and 429', () => {
   assert.equal(ok.blocked, false);
 });
 
+test('Item 7: detectHhBlockOrCaptcha does not false-positive on normal vacancy pages mentioning Qrator or DDoS-Guard', () => {
+  const normalVacancyHtml = `
+    <html>
+      <body>
+        <h1 data-qa="vacancy-title">Инженер сетевой безопасности (SecOps)</h1>
+        <div data-qa="vacancy-description">
+          <p>Защита периметра от DDoS-атак с помощью Qrator и DDoS-Guard, настройка WAF.</p>
+        </div>
+      </body>
+    </html>
+  `;
+  const res = detectHhBlockOrCaptcha(200, normalVacancyHtml, 'https://hh.ru/vacancy/12345678');
+  assert.equal(res.blocked, false);
+
+  // Real DDoS-Guard / Qrator challenge interstitial without normal hh.ru markup MUST still stop collection
+  const challengeHtml = '<html><head><title>DDoS-Guard</title></head><body>Checking your browser before accessing hh.ru</body></html>';
+  const challengeRes = detectHhBlockOrCaptcha(200, challengeHtml, 'https://hh.ru/search/vacancy');
+  assert.equal(challengeRes.blocked, true);
+  assert.equal(challengeRes.reason, 'captcha');
+
+  const qratorChallengeHtml = '<html><body><script src="/qrator_jsr_challenge.js"></script></body></html>';
+  const qratorRes = detectHhBlockOrCaptcha(200, qratorChallengeHtml, 'https://hh.ru/search/vacancy');
+  assert.equal(qratorRes.blocked, true);
+  assert.equal(qratorRes.reason, 'captcha');
+});
+
 test('parseHhVacancyHtml extracts full description, all key skills, and similar IDs from DOM markup', () => {
   const fixtureHtml = `
     <html>

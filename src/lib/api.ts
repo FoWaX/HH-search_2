@@ -132,6 +132,11 @@ export async function saveWorkspaceSettings(payload: {
   return handleJson(res);
 }
 
+export async function dismissCorruptionWarningApi(): Promise<{ ok: boolean; workspace: WorkspaceState }> {
+  const res = await fetch('/api/workspace/dismiss-corruption-warning', { method: 'POST' });
+  return handleJson(res);
+}
+
 export async function startAiAnalysis(
   payload: AnalyzeRequestPayload,
 ): Promise<{ ok: boolean; activeJob: ActiveJobState }> {

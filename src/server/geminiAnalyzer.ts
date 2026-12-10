@@ -1,6 +1,12 @@
 import crypto from 'node:crypto';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { sanitizeExtractedKeywords } from '../shared/analytics';
+import {
+  CURRENT_PROMPT_VERSION,
+  MAX_BATCH_CHARS,
+  MAX_BATCH_ITEMS,
+  MAX_DESCRIPTION_CHARS,
+} from '../shared/constants';
 import { normalizeText } from '../shared/matcher';
 import type {
   AllowedGeminiModel,
@@ -13,12 +19,53 @@ import type {
   Vacancy,
 } from '../shared/types';
 
-const PROMPT_VERSION = 'v1-ru-atomic-4groups';
+export const PROMPT_VERSION = CURRENT_PROMPT_VERSION;
 export const DEFAULT_GEMINI_MODEL: AllowedGeminiModel = 'gemini-4-hydrogen';
 export const ALLOWED_GEMINI_MODELS: ReadonlyArray<AllowedGeminiModel> = [
   'gemini-4-hydrogen',
   'gemini-3.5-flash-lite',
 ];
+
+export function prepareDescriptionForPrompt(description: string): {
+  text: string;
+  truncated: boolean;
+  originalLength: number;
+} {
+  const originalLength = description.length;
+  if (originalLength <= MAX_DESCRIPTION_CHARS) {
+    return { text: description, truncated: false, originalLength };
+  }
+  return {
+    text: description.slice(0, MAX_DESCRIPTION_CHARS),
+    truncated: true,
+    originalLength,
+  };
+}
+
+export class TruncatedJsonResponseError extends SyntaxError {
+  readonly isTruncatedJson = true;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'TruncatedJsonResponseError';
+  }
+}
+
+export function isTruncatedJsonError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof TruncatedJsonResponseError || err instanceof SyntaxError) return true;
+  if (typeof err === 'object' && (err as { isTruncatedJson?: boolean }).isTruncatedJson === true) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  return (
+    msg.includes('unexpected end of json') ||
+    msg.includes('unterminated string in json') ||
+    msg.includes('json.parse') ||
+    msg.includes('truncated json') ||
+    /expected .* in json/.test(msg)
+  );
+}
 
 export function resolveGeminiModel(requested?: string): AllowedGeminiModel {
   if (requested === 'gemini-3.5-flash-lite') return 'gemini-3.5-flash-lite';
@@ -227,6 +274,21 @@ export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
   const detailSuffix = buildCompactDiagnosticSuffix(parsed);
 
   if (
+    fullText.includes('user location is not supported') ||
+    (fullText.includes('failed_precondition') && fullText.includes('location'))
+  ) {
+    return {
+      reason: 'ai_location_blocked',
+      health: 'error',
+      message: `Gemini API недоступен для текущего региона/IP («User location is not supported»). Разбор остановлен сразу после первого запроса. Подключитесь через поддерживаемый регион и повторите.${detailSuffix}`,
+      rawDetail: parsed.rawClean,
+      httpStatus: parsed.httpStatus ?? 400,
+      apiStatus: parsed.apiStatus ?? 'FAILED_PRECONDITION',
+      retryable: false,
+    };
+  }
+
+  if (
     parsed.rawClean === 'MISSING_API_KEY' ||
     parsed.httpStatus === 401 ||
     parsed.httpStatus === 403 ||
@@ -401,23 +463,25 @@ export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
 }
 
 /**
- * Splits vacancies into free-tier friendly batches bounded by both item count and character budget.
+ * Splits vacancies into free-tier friendly batches bounded by both item count (up to 12)
+ * and character budget (up to 55000 chars).
  */
 export function buildAnalysisBatches(
   vacancies: Vacancy[],
-  maxItemsPerBatch = 3,
-  maxCharsPerBatch = 12000,
+  maxItemsPerBatch = 6,
+  maxCharsPerBatch = MAX_BATCH_CHARS,
 ): Vacancy[][] {
-  const boundedItems = Math.max(1, Math.min(5, maxItemsPerBatch));
+  const boundedItems = Math.max(1, Math.min(MAX_BATCH_ITEMS, maxItemsPerBatch));
+  const boundedChars = Math.max(1000, Math.min(MAX_BATCH_CHARS, maxCharsPerBatch));
   const batches: Vacancy[][] = [];
   let current: Vacancy[] = [];
   let currentChars = 0;
 
   for (const v of vacancies) {
-    const snippetLen = Math.min(v.description.length, 4500);
+    const snippetLen = Math.min(v.description.length, MAX_DESCRIPTION_CHARS);
     if (
       current.length > 0 &&
-      (current.length >= boundedItems || currentChars + snippetLen > maxCharsPerBatch)
+      (current.length >= boundedItems || currentChars + snippetLen > boundedChars)
     ) {
       batches.push(current);
       current = [];
@@ -447,7 +511,7 @@ export function estimateAnalysisForVacancies(params: {
   forceReanalyze?: boolean;
 }): AnalysisEstimate {
   const { vacancies, cachedHashes, model, modelUsage, forceReanalyze } = params;
-  const boundedBatchSize = Math.max(1, Math.min(5, Number(params.batchSize) || 3));
+  const boundedBatchSize = Math.max(1, Math.min(MAX_BATCH_ITEMS, Number(params.batchSize) || 6));
 
   let cachedCount = 0;
   const uncached: Vacancy[] = [];
@@ -462,13 +526,16 @@ export function estimateAnalysisForVacancies(params: {
     }
   }
 
-  const batches = buildAnalysisBatches(uncached, boundedBatchSize);
+  const batches = buildAnalysisBatches(uncached, boundedBatchSize, MAX_BATCH_CHARS);
   const requiredRequests = batches.length;
 
   // Approximate token count for Russian/technical text (~3.2 chars/token + ~550 system prompt tokens per batch)
   let estimatedInputTokens = 0;
   for (const batch of batches) {
-    const chars = batch.reduce((sum, v) => sum + Math.min(v.description.length, 4500) + v.title.length + 80, 0);
+    const chars = batch.reduce(
+      (sum, v) => sum + Math.min(v.description.length, MAX_DESCRIPTION_CHARS) + v.title.length + 80,
+      0,
+    );
     estimatedInputTokens += Math.round(chars / 3.2) + 550;
   }
 
@@ -563,7 +630,7 @@ export async function probeGeminiModel(model: AllowedGeminiModel): Promise<{
       quotaIds: classified.quotaIds,
       retryAfterSec: classified.retryAfterSec,
       totalTokens: 0,
-      consumeRequest: false,
+      consumeRequest: true,
     };
   }
 }
@@ -579,12 +646,12 @@ export async function analyzeVacancyBatch(
 
   const payloadText = vacancies
     .map((v, idx) => {
-      const trimmedDesc = v.description.slice(0, 4500);
+      const prepared = prepareDescriptionForPrompt(v.description);
       return [
         `=== ВАКАНСИЯ ${idx + 1} ===`,
         `vacancyId: ${v.id}`,
         `Название: ${v.title}`,
-        `Описание:\n${trimmedDesc}`,
+        `Описание:\n${prepared.text}`,
       ].join('\n');
     })
     .join('\n\n');
@@ -650,18 +717,28 @@ export async function analyzeVacancyBatch(
     },
   });
 
-  const rawText = (response.text ?? '[]').trim();
-  const parsed = JSON.parse(rawText) as Array<{
-    vacancyId?: string;
-    keywords?: ExtractedKeyword[];
-  }>;
+  const rawText = (response.text ?? '').trim();
+  if (!rawText) {
+    throw new TruncatedJsonResponseError('Получен пустой JSON-ответ от модели Gemini.');
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    throw new TruncatedJsonResponseError(
+      `Ответ Gemini оборван или содержит некорректный JSON: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  if (!Array.isArray(parsed)) {
+    throw new TruncatedJsonResponseError('Ответ Gemini имеет некорректную структуру JSON (ожидался массив).');
+  }
 
   const map = new Map<string, ExtractedKeyword[]>();
-  if (Array.isArray(parsed)) {
-    for (const item of parsed) {
-      if (item && typeof item.vacancyId === 'string' && Array.isArray(item.keywords)) {
-        map.set(item.vacancyId, sanitizeExtractedKeywords(item.keywords));
-      }
+  for (const item of parsed as Array<{ vacancyId?: string; keywords?: ExtractedKeyword[] }>) {
+    if (item && typeof item.vacancyId === 'string' && Array.isArray(item.keywords)) {
+      map.set(item.vacancyId, sanitizeExtractedKeywords(item.keywords));
     }
   }
 
@@ -669,4 +746,56 @@ export async function analyzeVacancyBatch(
     resultsByVacancyId: map,
     totalTokens: response.usageMetadata?.totalTokenCount ?? 0,
   };
+}
+
+/**
+ * Executes a batch call and automatically splits the batch in half and retries both halves
+ * whenever the model returns a truncated / unparseable JSON response.
+ */
+export async function executeBatchWithSplitRecovery(params: {
+  batch: Vacancy[];
+  runBatch: (subBatch: Vacancy[]) => Promise<BatchExtractionResult>;
+  onSplit?: (originalSize: number, leftSize: number, rightSize: number, err: unknown) => void;
+  signal?: AbortSignal;
+}): Promise<BatchExtractionResult & { splitCount: number }> {
+  const { batch, runBatch, onSplit, signal } = params;
+  if (signal?.aborted) {
+    throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+  }
+
+  try {
+    const res = await runBatch(batch);
+    return { ...res, splitCount: 0 };
+  } catch (err) {
+    if (batch.length > 1 && isTruncatedJsonError(err)) {
+      const mid = Math.ceil(batch.length / 2);
+      const left = batch.slice(0, mid);
+      const right = batch.slice(mid);
+      onSplit?.(batch.length, left.length, right.length, err);
+
+      const leftRes = await executeBatchWithSplitRecovery({
+        batch: left,
+        runBatch,
+        onSplit,
+        signal,
+      });
+      const rightRes = await executeBatchWithSplitRecovery({
+        batch: right,
+        runBatch,
+        onSplit,
+        signal,
+      });
+
+      const merged = new Map<string, ExtractedKeyword[]>(leftRes.resultsByVacancyId);
+      for (const [id, kw] of rightRes.resultsByVacancyId.entries()) {
+        merged.set(id, kw);
+      }
+      return {
+        resultsByVacancyId: merged,
+        totalTokens: leftRes.totalTokens + rightRes.totalTokens,
+        splitCount: 1 + leftRes.splitCount + rightRes.splitCount,
+      };
+    }
+    throw err;
+  }
 }

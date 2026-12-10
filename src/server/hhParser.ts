@@ -172,9 +172,7 @@ export function detectHhBlockOrCaptcha(
     lowerBody.includes('check-captcha') ||
     lowerBody.includes('hhcaptcha') ||
     lowerBody.includes('подтвердите, что вы не робот') ||
-    lowerBody.includes('введите символы с картинки') ||
-    lowerBody.includes('ddos-guard') ||
-    lowerBody.includes('qrator')
+    lowerBody.includes('введите символы с картинки')
   ) {
     return {
       blocked: true,
@@ -182,6 +180,36 @@ export function detectHhBlockOrCaptcha(
       message:
         'hh.ru запросил капчу или проверку браузера. Сбор остановлен без обхода защиты; уже собранные вакансии сохранены.',
     };
+  }
+
+  // Distinguish actual DDoS-Guard / Qrator interstitial challenges from normal hh.ru pages
+  // whose vacancy descriptions merely mention "Qrator" or "DDoS-Guard" as skills/companies.
+  const hasNormalHhMarkup =
+    status === 200 &&
+    (body.includes('data-qa="vacancy-title"') ||
+      body.includes('data-qa="vacancy-description"') ||
+      body.includes('id="HH-Lux-InitialState"') ||
+      body.includes('data-qa="vacancy-serp__vacancy"') ||
+      body.includes('data-qa="serp-item__title"'));
+
+  if (!hasNormalHhMarkup) {
+    const looksLikeAntiBotInterstitial =
+      /<title[^>]*>[^<]*(ddos-guard|qrator)/i.test(lowerBody) ||
+      lowerBody.includes('ddos-guard.net') ||
+      lowerBody.includes('check.ddos-guard') ||
+      lowerBody.includes('qrator_jsr') ||
+      lowerBody.includes('qrator.net') ||
+      lowerBody.includes('qrator-challenge') ||
+      (body.length < 15000 && (lowerBody.includes('ddos-guard') || lowerBody.includes('qrator')));
+
+    if (looksLikeAntiBotInterstitial) {
+      return {
+        blocked: true,
+        reason: 'captcha',
+        message:
+          'hh.ru запросил проверку браузера (DDoS-Guard / Qrator). Сбор остановлен без обхода защиты; уже собранные вакансии сохранены.',
+      };
+    }
   }
 
   if (status === 429) {

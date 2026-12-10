@@ -28,6 +28,9 @@ export interface Vacancy {
   analysisStatus: AnalysisStatus;
   analysisError?: string;
   analyzedAt?: string;
+  promptVersion?: string;
+  descriptionTruncated?: boolean;
+  truncatedFromChars?: number;
   extractedKeywords: ExtractedKeyword[];
   fromCache?: boolean;
   similarSourceId?: string;
@@ -48,6 +51,7 @@ export type IncompleteReason =
   | 'network_error'
   | 'partial_urls'
   | 'ai_quota'
+  | 'ai_location_blocked'
   | 'ai_error'
   | 'missing_api_key';
 
@@ -69,6 +73,10 @@ export interface WorkspaceState {
   synonymGroups: SynonymGroup[];
   lastCollectionNotice: RunNotice | null;
   lastAnalysisNotice: RunNotice | null;
+  corruptionWarning?: {
+    backupFileName: string;
+    message: string;
+  } | null;
   updatedAt: string;
 }
 
@@ -176,6 +184,7 @@ export interface CollectRequestPayload {
   includeSimilar?: boolean;
   similarLimit?: number;
   similarPerVacancy?: number;
+  replaceExisting?: boolean;
 }
 
 export interface ManualVacancyPayload {

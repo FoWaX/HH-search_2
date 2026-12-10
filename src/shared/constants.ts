@@ -1,5 +1,10 @@
 import type { HhAreaNode, KeywordGroup, RequirementLevel, SynonymGroup } from './types';
 
+export const CURRENT_PROMPT_VERSION = 'v2-ru-atomic-4groups';
+export const MAX_DESCRIPTION_CHARS = 18000;
+export const MAX_BATCH_ITEMS = 12;
+export const MAX_BATCH_CHARS = 55000;
+
 export const KEYWORD_GROUP_LABELS: Record<KeywordGroup, string> = {
   technologies: 'Технологии',
   tasks: 'Задачи',

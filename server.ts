@@ -48,12 +48,22 @@ import {
   queryActivityLogs,
   readRawActivityLogJsonl,
 } from './src/server/activityLogger';
+import { MAX_BATCH_ITEMS } from './src/shared/constants';
+import {
+  blockDataDirectoryMiddleware,
+  rejectForeignOriginMiddleware,
+  resolveServerHost,
+} from './src/server/security';
 import type { ActivityLogCategory, ActivityLogLevel, ActivityLogSource } from './src/shared/types';
 
 async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT || 3000);
+  const HOST = resolveServerHost(process.env.HOST);
+  const isProduction = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
 
+  app.use(blockDataDirectoryMiddleware);
+  app.use(rejectForeignOriginMiddleware);
   app.use(express.json({ limit: '5mb' }));
 
   // --- API Routes ---
@@ -168,6 +178,7 @@ async function startServer() {
       includeSimilar: Boolean(body.includeSimilar),
       similarLimit: Number(body.similarLimit) || 10,
       similarPerVacancy: Number(body.similarPerVacancy) || 2,
+      replaceExisting: Boolean(body.replaceExisting),
     });
 
     if (!result.started) {
@@ -352,10 +363,17 @@ async function startServer() {
     res.json({ ok: true, workspace: saved });
   });
 
+  app.post('/api/workspace/dismiss-corruption-warning', (_req, res) => {
+    const ws = loadWorkspace();
+    ws.corruptionWarning = null;
+    const saved = saveWorkspace(ws);
+    res.json({ ok: true, workspace: saved });
+  });
+
   app.post('/api/analyze/estimate', (req, res) => {
     const body = (req.body || {}) as AnalyzeRequestPayload;
     const model = resolveGeminiModel(body.model);
-    const batchSize = Math.max(1, Math.min(5, Number(body.batchSize) || 3));
+    const batchSize = Math.max(1, Math.min(MAX_BATCH_ITEMS, Number(body.batchSize) || 6));
     const forceReanalyze = Boolean(body.forceReanalyze);
 
     const ws = loadWorkspace();
@@ -471,7 +489,7 @@ async function startServer() {
     const result = startAnalysisJob({
       onlyFailedOrPending: body.onlyFailedOrPending !== false,
       vacancyIds: Array.isArray(body.vacancyIds) ? body.vacancyIds.map(String) : undefined,
-      batchSize: Number(body.batchSize) || 3,
+      batchSize: Math.max(1, Math.min(MAX_BATCH_ITEMS, Number(body.batchSize) || 6)),
       delayMs: Number(body.delayMs) || 4500,
       forceReanalyze: Boolean(body.forceReanalyze),
       model: resolveGeminiModel(body.model),
@@ -601,7 +619,7 @@ async function startServer() {
   const httpServer = http.createServer(app);
 
   // --- Frontend Serving (Vite dev middleware or production dist) ---
-  if (process.env.NODE_ENV !== 'production') {
+  if (!isProduction) {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -619,22 +637,24 @@ async function startServer() {
     });
   }
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, HOST, () => {
     const ws = loadWorkspace();
     appendActivityLog({
       category: 'system',
       level: 'info',
       action: 'server.start',
-      message: `Сервер ВакансияРадар запущен на порту ${PORT} (вакансий в базе: ${ws.vacancies.length}, Gemini ключ: ${isGeminiConfigured() ? 'подключён' : 'не задан'}).`,
+      message: `Сервер ВакансияРадар запущен на ${HOST}:${PORT} (${isProduction ? 'prod' : 'dev'}, вакансий в базе: ${ws.vacancies.length}, Gemini ключ: ${isGeminiConfigured() ? 'подключён' : 'не задан'}).`,
       details: {
+        host: HOST,
         port: PORT,
+        mode: isProduction ? 'production' : 'development',
         vacanciesCount: ws.vacancies.length,
         aiCacheCount: getAiCacheCount(),
         geminiConfigured: isGeminiConfigured(),
         defaultModel: DEFAULT_GEMINI_MODEL,
       },
     });
-    console.log(`ВакансияРадар запущен на http://localhost:${PORT}`);
+    console.log(`ВакансияРадар запущен на http://${HOST}:${PORT}`);
   });
 }
 

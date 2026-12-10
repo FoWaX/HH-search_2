@@ -1,13 +1,19 @@
-import { AlertTriangle, RefreshCw, Square } from 'lucide-react';
-import type { ActiveJobState, AnalyticsSummary, RunNotice } from '../shared/types';
+import { AlertTriangle, RefreshCw, Square, X } from 'lucide-react';
+import { MAX_DESCRIPTION_CHARS } from '../shared/constants';
+import type { ActiveJobState, AnalyticsSummary, RunNotice, WorkspaceState } from '../shared/types';
 
 interface IncompleteBannerProps {
   analytics: AnalyticsSummary;
   activeJob: ActiveJobState | null;
   lastCollectionNotice: RunNotice | null;
   lastAnalysisNotice: RunNotice | null;
+  corruptionWarning?: WorkspaceState['corruptionWarning'];
+  stalePromptCount?: number;
+  truncatedDescriptionCount?: number;
   onRetryFailed: () => void;
   onAnalyzePending: () => void;
+  onReanalyzeStale?: () => void;
+  onDismissCorruptionWarning?: () => void;
   onStopJob: () => void;
 }
 
@@ -16,8 +22,13 @@ export function IncompleteBanner({
   activeJob,
   lastCollectionNotice,
   lastAnalysisNotice,
+  corruptionWarning,
+  stalePromptCount = 0,
+  truncatedDescriptionCount = 0,
   onRetryFailed,
   onAnalyzePending,
+  onReanalyzeStale,
+  onDismissCorruptionWarning,
   onStopJob,
 }: IncompleteBannerProps) {
   const isRunning = activeJob && (activeJob.status === 'running' || activeJob.status === 'stopping');
@@ -96,7 +107,19 @@ export function IncompleteBanner({
     );
   }
 
-  if (warnings.length === 0) {
+  if (stalePromptCount > 0) {
+    warnings.push(
+      `Найдено ${stalePromptCount} вакансий, разобранных предыдущей версией правил (где могли обрезаться цифры и точки в терминах вроде «1С», «.NET», «44-ФЗ», «3D» или разрываться «TCP/IP стек»). Рекомендуется разобрать их заново.`,
+    );
+  }
+
+  if (truncatedDescriptionCount > 0) {
+    warnings.push(
+      `У ${truncatedDescriptionCount} вакансий описание длиннее ${MAX_DESCRIPTION_CHARS.toLocaleString('ru-RU')} символов — при отправке в Gemini оно обрезается до этого лимита.`,
+    );
+  }
+
+  if (!corruptionWarning && warnings.length === 0) {
     return null;
   }
 
@@ -106,51 +129,92 @@ export function IncompleteBanner({
     lastAnalysisNotice?.status === 'error';
 
   return (
-    <section
-      role="status"
-      className={`mb-6 rounded-lg border px-4 py-3.5 ${
-        hasSevere
-          ? 'border-red-200 bg-red-50/70 text-red-950'
-          : 'border-amber-200 bg-amber-50/70 text-amber-950'
-      }`}
-    >
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-        <div className="flex items-start gap-2.5 min-w-0 flex-1">
-          <AlertTriangle
-            className={`mt-0.5 h-4 w-4 shrink-0 ${hasSevere ? 'text-red-700' : 'text-amber-700'}`}
-          />
-          <div className="space-y-1 text-xs leading-relaxed min-w-0">
-            <p className="font-semibold">Внимание: неполные данные</p>
-            {warnings.map((text, idx) => (
-              <p key={idx} className="text-slate-800 break-words">
-                {text}
-              </p>
-            ))}
+    <div className="mb-6 space-y-3">
+      {corruptionWarning && (
+        <section
+          role="alert"
+          className="rounded-lg border border-red-300 bg-red-50 px-4 py-3.5 text-red-950"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-700" />
+              <div className="space-y-1 text-xs leading-relaxed">
+                <p className="font-semibold">Повреждённый файл рабочей области сохранён в резервную копию</p>
+                <p className="text-red-900 break-words">{corruptionWarning.message}</p>
+              </div>
+            </div>
+            {onDismissCorruptionWarning && (
+              <button
+                type="button"
+                aria-label="Скрыть предупреждение о резервной копии"
+                onClick={onDismissCorruptionWarning}
+                className="rounded p-1 text-red-700 hover:bg-red-100 shrink-0 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            )}
           </div>
-        </div>
+        </section>
+      )}
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0 pl-6 sm:pl-0">
-          {analytics.failedVacancies > 0 && (
-            <button
-              type="button"
-              onClick={onRetryFailed}
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-900 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              Повторить неудачные ({analytics.failedVacancies})
-            </button>
-          )}
-          {analytics.pendingVacancies > 0 && (
-            <button
-              type="button"
-              onClick={onAnalyzePending}
-              className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Разобрать ожидающие ({analytics.pendingVacancies})
-            </button>
-          )}
-        </div>
-      </div>
-    </section>
+      {warnings.length > 0 && (
+        <section
+          role="status"
+          className={`rounded-lg border px-4 py-3.5 ${
+            hasSevere
+              ? 'border-red-200 bg-red-50/70 text-red-950'
+              : 'border-amber-200 bg-amber-50/70 text-amber-950'
+          }`}
+        >
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              <AlertTriangle
+                className={`mt-0.5 h-4 w-4 shrink-0 ${hasSevere ? 'text-red-700' : 'text-amber-700'}`}
+              />
+              <div className="space-y-1 text-xs leading-relaxed min-w-0">
+                <p className="font-semibold">Внимание: неполные или устаревшие данные</p>
+                {warnings.map((text, idx) => (
+                  <p key={idx} className="text-slate-800 break-words">
+                    {text}
+                  </p>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0 pl-6 sm:pl-0">
+              {stalePromptCount > 0 && onReanalyzeStale && (
+                <button
+                  type="button"
+                  onClick={onReanalyzeStale}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-amber-400 bg-white px-3 py-1.5 text-xs font-medium text-amber-950 hover:bg-amber-100/60 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Разобрать заново ({stalePromptCount})
+                </button>
+              )}
+              {analytics.failedVacancies > 0 && (
+                <button
+                  type="button"
+                  onClick={onRetryFailed}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-900 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Повторить неудачные ({analytics.failedVacancies})
+                </button>
+              )}
+              {analytics.pendingVacancies > 0 && (
+                <button
+                  type="button"
+                  onClick={onAnalyzePending}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Разобрать ожидающие ({analytics.pendingVacancies})
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+    </div>
   );
 }

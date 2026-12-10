@@ -1,9 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  PROMPT_VERSION,
+  TruncatedJsonResponseError,
+  buildAnalysisBatches,
   classifyGeminiError,
   computeDescriptionHash,
   estimateAnalysisForVacancies,
+  executeBatchWithSplitRecovery,
+  prepareDescriptionForPrompt,
 } from './geminiAnalyzer';
 import type { GeminiModelUsageState, Vacancy } from '../shared/types';
 
@@ -158,3 +163,86 @@ test('classifyGeminiError distinguishes per-minute free_tier_requests 429 from d
   assert.equal(overloadedErr.apiStatus, 'UNAVAILABLE');
   assert.equal(overloadedErr.retryable, true);
 });
+
+test('Item 1 & Item 2: PROMPT_VERSION is bumped to v2 and descriptions up to 18000 chars are not truncated', () => {
+  assert.notEqual(PROMPT_VERSION, 'v1-ru-atomic-4groups');
+  assert.equal(PROMPT_VERSION, 'v2-ru-atomic-4groups');
+
+  const text10k = 'A'.repeat(10000);
+  const prep10k = prepareDescriptionForPrompt(text10k);
+  assert.equal(prep10k.truncated, false);
+  assert.equal(prep10k.text.length, 10000);
+
+  const text18k = 'B'.repeat(18000);
+  const prep18k = prepareDescriptionForPrompt(text18k);
+  assert.equal(prep18k.truncated, false);
+  assert.equal(prep18k.text.length, 18000);
+
+  const text21k = 'C'.repeat(21500);
+  const prep21k = prepareDescriptionForPrompt(text21k);
+  assert.equal(prep21k.truncated, true);
+  assert.equal(prep21k.originalLength, 21500);
+  assert.equal(prep21k.text.length, 18000);
+});
+
+test('Item 3: buildAnalysisBatches packs up to 12 vacancies and 55000 chars, and split recovery halves batches on truncated JSON', async () => {
+  const shortVacancies = Array.from({ length: 12 }, (_, idx) =>
+    makeVacancy(`v${idx + 1}`, 'Опыт разработки на TypeScript и React. '.repeat(40)),
+  );
+  const oneBatch = buildAnalysisBatches(shortVacancies, 12);
+  assert.equal(oneBatch.length, 1);
+  assert.equal(oneBatch[0].length, 12);
+
+  // Character cap of 55000 splits when total chars exceed 55000
+  const largeVacancies = Array.from({ length: 5 }, (_, idx) =>
+    makeVacancy(`big${idx + 1}`, 'X'.repeat(15000)),
+  );
+  const charBatches = buildAnalysisBatches(largeVacancies, 12);
+  // 3 * 15000 = 45000 <= 55000; 4th would be 60000 > 55000 -> [3, 2]
+  assert.equal(charBatches.length, 2);
+  assert.equal(charBatches[0].length, 3);
+  assert.equal(charBatches[1].length, 2);
+
+  // Split recovery: batch of 4 fails with truncated JSON, splits into 2+2 and succeeds
+  const batch4 = shortVacancies.slice(0, 4);
+  const attemptedSizes: number[] = [];
+  const splits: Array<[number, number, number]> = [];
+
+  const recovered = await executeBatchWithSplitRecovery({
+    batch: batch4,
+    onSplit: (orig, left, right) => splits.push([orig, left, right]),
+    runBatch: async (sub) => {
+      attemptedSizes.push(sub.length);
+      if (sub.length > 2) {
+        throw new TruncatedJsonResponseError('Unexpected end of JSON input');
+      }
+      const map = new Map();
+      for (const v of sub) {
+        map.set(v.id, [{ term: 'TypeScript', group: 'technologies', level: 'required' }]);
+      }
+      return { resultsByVacancyId: map, totalTokens: sub.length * 100 };
+    },
+  });
+
+  assert.deepEqual(attemptedSizes, [4, 2, 2]);
+  assert.deepEqual(splits, [[4, 2, 2]]);
+  assert.equal(recovered.splitCount, 1);
+  assert.equal(recovered.totalTokens, 400);
+  assert.equal(recovered.resultsByVacancyId.size, 4);
+});
+
+test('Item 8: classifyGeminiError detects User location is not supported and marks it non-retryable', () => {
+  const errPayload = JSON.stringify({
+    error: {
+      code: 400,
+      message: 'User location is not supported for the API use.',
+      status: 'FAILED_PRECONDITION',
+    },
+  });
+  const classified = classifyGeminiError(new Error(errPayload));
+  assert.equal(classified.reason, 'ai_location_blocked');
+  assert.equal(classified.retryable, false);
+  assert.equal(classified.health, 'error');
+  assert.equal(classified.message.includes('User location is not supported'), true);
+});
+

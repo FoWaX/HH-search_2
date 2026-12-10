@@ -24,6 +24,7 @@ import {
   clearAiCacheApi,
   clearAllVacancies,
   deleteVacancy,
+  dismissCorruptionWarningApi,
   fetchJobStatus,
   fetchWorkspace,
   loadDemoDataset,
@@ -37,7 +38,12 @@ import {
   updateGeminiLimitsApi,
 } from './lib/api';
 import { computeAnalytics } from './shared/analytics';
-import { DEFAULT_STOP_WORDS, DEFAULT_SYNONYM_GROUPS } from './shared/constants';
+import {
+  CURRENT_PROMPT_VERSION,
+  DEFAULT_STOP_WORDS,
+  DEFAULT_SYNONYM_GROUPS,
+  MAX_DESCRIPTION_CHARS,
+} from './shared/constants';
 import { buildExcelWorkbookBytes } from './shared/exportUtils';
 import { normalizeText } from './shared/matcher';
 import type {
@@ -141,6 +147,36 @@ export default function App() {
       ),
     [workspace.vacancies, workspace.resumeText, workspace.stopWords, workspace.synonymGroups],
   );
+
+  const stalePromptVacancyIds = useMemo(
+    () =>
+      workspace.vacancies
+        .filter(
+          (v) =>
+            v.analysisStatus === 'done' &&
+            v.source !== 'demo' &&
+            v.promptVersion !== CURRENT_PROMPT_VERSION,
+        )
+        .map((v) => v.id),
+    [workspace.vacancies],
+  );
+
+  const truncatedDescriptionCount = useMemo(
+    () =>
+      workspace.vacancies.filter(
+        (v) => v.descriptionTruncated || v.description.length > MAX_DESCRIPTION_CHARS,
+      ).length,
+    [workspace.vacancies],
+  );
+
+  async function handleDismissCorruptionWarning() {
+    try {
+      const res = await dismissCorruptionWarningApi();
+      setWorkspace(res.workspace);
+    } catch {
+      setWorkspace((prev) => ({ ...prev, corruptionWarning: null }));
+    }
+  }
 
   async function handleStartCollect(payload: CollectRequestPayload) {
     setGlobalError(null);
@@ -516,6 +552,16 @@ export default function App() {
             activeJob={activeJob}
             lastCollectionNotice={workspace.lastCollectionNotice}
             lastAnalysisNotice={workspace.lastAnalysisNotice}
+            corruptionWarning={workspace.corruptionWarning}
+            stalePromptCount={stalePromptVacancyIds.length}
+            truncatedDescriptionCount={truncatedDescriptionCount}
+            onDismissCorruptionWarning={() => void handleDismissCorruptionWarning()}
+            onReanalyzeStale={() =>
+              void handleStartAnalyze({
+                vacancyIds: stalePromptVacancyIds,
+                forceReanalyze: true,
+              })
+            }
             onStopJob={handleStopJob}
             onRetryFailed={() =>
               void handleStartAnalyze({

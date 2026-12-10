@@ -190,14 +190,14 @@ export function GeminiBudgetPanel({
                       Переключить на {otherModel}
                     </button>
                   )}
-                {batchSize < 5 && (
+                {batchSize < 12 && (
                   <button
                     type="button"
                     disabled={isBusy}
-                    onClick={() => onChangeBatchSize(5)}
+                    onClick={() => onChangeBatchSize(12)}
                     className="rounded-md border border-amber-400 bg-white px-2.5 py-1.5 text-xs font-medium text-amber-950 hover:bg-amber-100/60 whitespace-nowrap cursor-pointer"
                   >
-                    Пакет по 5 вак.
+                    Пакет по 12 вак.
                   </button>
                 )}
               </div>
@@ -312,9 +312,9 @@ export function GeminiBudgetPanel({
       {/* Honest disclaimer + AI Studio usage link + counter reset */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
         <p className="leading-relaxed">
-          Google Gemini API не отдаёт точный остаток квоты по запросу — приложение считает запросы,
-          отправленные отсюда ({usage.usageDateUtc} UTC), и фиксирует ответы 429. Точный остаток по
-          аккаунту:{' '}
+          Google Gemini API не отдаёт точный остаток квоты по запросу — приложение считает все
+          отправленные запросы (включая неудавшиеся, сброс в 00:00 PT / тихоокеанское время, текущая
+          дата: {usage.usageDateUtc} PT) и фиксирует ответы 429. Точный остаток по аккаунту:{' '}
           <a
             href="https://aistudio.google.com/usage"
             target="_blank"

@@ -136,4 +136,32 @@ test('Excel workbook export produces valid multi-sheet XLSX with Russian headers
 
   const twoColCsv = buildTwoColumnCsv(analytics);
   assert.equal(twoColCsv.includes('TypeScript'), true);
+
+  // Item 13: Sheet "Два столбца" must store counts and percentages as numeric cells (not strings)
+  const twoColSheet = wb.Sheets['Два столбца'];
+  assert.ok(twoColSheet);
+  // Row 2 (index 2 in A1 notation): C2=requiredCount, D2=plusCount, E2=vacancyCount, F2=vacancyShare, I2=tag.vacancyCount, J2=tag.vacancyShare
+  for (const addr of ['C2', 'D2', 'E2', 'F2', 'I2', 'J2']) {
+    const cell = twoColSheet[addr];
+    assert.ok(cell, `Expected cell ${addr} on sheet Два столбца`);
+    assert.equal(cell.t, 'n', `Expected cell ${addr} to be numeric, got type=${cell.t} value=${cell.v}`);
+    assert.equal(typeof cell.v, 'number');
+  }
 });
+
+test('Item 1: splitAtomicTerms preserves leading digits/dots (1С, .NET, 44-ФЗ, 3D) and TCP/IP стек while stripping only list markers', () => {
+  assert.deepEqual(splitAtomicTerms('1С'), ['1С']);
+  assert.deepEqual(splitAtomicTerms('.NET'), ['.NET']);
+  assert.deepEqual(splitAtomicTerms('44-ФЗ'), ['44-ФЗ']);
+  assert.deepEqual(splitAtomicTerms('3D'), ['3D']);
+  assert.deepEqual(splitAtomicTerms('TCP/IP стек'), ['TCP/IP стек']);
+
+  // Only list markers ("• ", "- ", "1. ", "2) ") should be stripped
+  assert.deepEqual(splitAtomicTerms('• 1С'), ['1С']);
+  assert.deepEqual(splitAtomicTerms('- .NET'), ['.NET']);
+  assert.deepEqual(splitAtomicTerms('1. 44-ФЗ'), ['44-ФЗ']);
+  assert.deepEqual(splitAtomicTerms('2) 3D'), ['3D']);
+  assert.deepEqual(splitAtomicTerms('1. Python, 2) Docker'), ['Python', 'Docker']);
+  assert.deepEqual(splitAtomicTerms('CI/CD / Docker'), ['CI/CD', 'Docker']);
+});
+

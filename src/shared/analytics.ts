@@ -30,13 +30,70 @@ const ATOMIC_SLASH_TERMS = new Set([
   'r&d',
 ]);
 
+const ATOMIC_SLASH_TERMS_LIST = Array.from(ATOMIC_SLASH_TERMS).sort((a, b) => b.length - a.length);
+
+function stripLeadingListMarker(value: string): string {
+  let out = value.trim();
+  let prev = '';
+  while (out !== prev) {
+    prev = out;
+    // Strip only explicit list markers: "1. ", "2) ", "• ", "· ", "- ", "– ", "— ", "* "
+    out = out
+      .replace(/^\d+[.)]\s+/, '')
+      .replace(/^[•·]\s*/, '')
+      .replace(/^[-–—*]\s+/, '')
+      .trim();
+  }
+  return out;
+}
+
+function splitPreservingAtomicSlashTerms(term: string): string[] {
+  if (!term.includes('/')) return [term];
+  const norm = normalizeText(term);
+  if (ATOMIC_SLASH_TERMS.has(norm)) return [term];
+
+  // Temporarily mask known atomic slash terms (e.g. "TCP/IP" inside "TCP/IP стек")
+  const tokens: string[] = [];
+  let masked = term;
+  for (const atomic of ATOMIC_SLASH_TERMS_LIST) {
+    if (!atomic.includes('/')) continue;
+    const escaped = atomic.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'giu');
+    masked = masked.replace(re, (match) => {
+      const idx = tokens.length;
+      tokens.push(match);
+      return `__ATOMIC_SLASH_${idx}__`;
+    });
+  }
+
+  // If no non-atomic slashes remain, keep the full phrase intact (e.g. "TCP/IP стек")
+  if (!masked.includes('/')) {
+    return [term];
+  }
+
+  const slashParts = masked
+    .split(/\s*\/\s*/)
+    .map((part) =>
+      part
+        .replace(/__ATOMIC_SLASH_(\d+)__/g, (_, i: string) => tokens[Number(i)] ?? '')
+        .trim(),
+    )
+    .filter(Boolean);
+
+  if (slashParts.length > 1 && slashParts.every((s) => s.length >= 2 && s.length <= 40)) {
+    return slashParts;
+  }
+  return [term];
+}
+
 /**
  * Ensures strictly one keyword/phrase per cell.
  * Splits accidental comma/semicolon/bullet lists emitted by AI or manual paste,
- * while preserving atomic slash terms like CI/CD, UI/UX, TCP/IP.
+ * strips only list markers ("• ", "- ", "1. ", "2) "), and preserves terms like
+ * "1С", ".NET", "44-ФЗ", "3D", and atomic slash terms like "CI/CD", "TCP/IP стек".
  */
 export function splitAtomicTerms(raw: string): string[] {
-  const trimmed = raw.trim().replace(/^[-•–—*·\d.)\s]+/, '').trim();
+  const trimmed = stripLeadingListMarker(raw);
   if (!trimmed) return [];
 
   // Split by semicolon, newline, or comma outside parentheses
@@ -60,21 +117,12 @@ export function splitAtomicTerms(raw: string): string[] {
 
   const result: string[] = [];
   for (const part of parts) {
-    const clean = part.replace(/^[-•–—*·\s]+/, '').replace(/[.;,\s]+$/, '').trim();
+    const clean = stripLeadingListMarker(part).replace(/[.;,\s]+$/, '').trim();
     if (!clean) continue;
 
-    // Split slash-joined independent technologies like "Docker / Kubernetes" unless known atomic
-    if (clean.includes('/') && !ATOMIC_SLASH_TERMS.has(normalizeText(clean))) {
-      const slashParts = clean.split(/\s*\/\s*/).map((s) => s.trim()).filter(Boolean);
-      if (slashParts.length > 1 && slashParts.every((s) => s.length >= 2 && s.length <= 40)) {
-        for (const sp of slashParts) {
-          result.push(sp);
-        }
-        continue;
-      }
+    for (const sp of splitPreservingAtomicSlashTerms(clean)) {
+      if (sp) result.push(sp);
     }
-
-    result.push(clean);
   }
 
   return result;
