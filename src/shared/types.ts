@@ -1,0 +1,224 @@
+export type KeywordGroup = 'technologies' | 'tasks' | 'domain' | 'soft_skills';
+
+export type RequirementLevel = 'required' | 'plus';
+
+export type VacancySource = 'hh_search' | 'hh_url' | 'hh_similar' | 'manual' | 'demo';
+
+export type AnalysisStatus = 'pending' | 'done' | 'failed';
+
+export interface ExtractedKeyword {
+  term: string;
+  group: KeywordGroup;
+  level: RequirementLevel;
+}
+
+export interface Vacancy {
+  id: string;
+  hhId?: string;
+  url?: string;
+  title: string;
+  company: string;
+  area: string;
+  experience: string;
+  salary?: string;
+  description: string;
+  keySkills: string[];
+  source: VacancySource;
+  collectedAt: string;
+  analysisStatus: AnalysisStatus;
+  analysisError?: string;
+  analyzedAt?: string;
+  extractedKeywords: ExtractedKeyword[];
+  fromCache?: boolean;
+  similarSourceId?: string;
+}
+
+export interface SynonymGroup {
+  id: string;
+  canonical: string;
+  aliases: string[];
+}
+
+export type IncompleteReason =
+  | 'captcha'
+  | 'blocked'
+  | 'rate_limit'
+  | 'stopped_by_user'
+  | 'network_error'
+  | 'partial_urls'
+  | 'ai_quota'
+  | 'ai_error'
+  | 'missing_api_key';
+
+export interface RunNotice {
+  id: string;
+  kind: 'collection' | 'analysis';
+  status: 'completed' | 'partial' | 'stopped' | 'error';
+  reason?: IncompleteReason;
+  message: string;
+  completedCount: number;
+  expectedCount: number;
+  timestamp: string;
+}
+
+export interface WorkspaceState {
+  vacancies: Vacancy[];
+  resumeText: string;
+  stopWords: string[];
+  synonymGroups: SynonymGroup[];
+  lastCollectionNotice: RunNotice | null;
+  lastAnalysisNotice: RunNotice | null;
+  updatedAt: string;
+}
+
+export interface ActiveJobState {
+  id: string;
+  kind: 'collection' | 'analysis';
+  status: 'running' | 'stopping' | 'completed' | 'partial' | 'stopped' | 'error';
+  stage: string;
+  completed: number;
+  total: number;
+  failed: number;
+  fromCache: number;
+  reason?: IncompleteReason;
+  warningMessage?: string;
+  startedAt: string;
+  finishedAt?: string;
+}
+
+export interface AggregatedKeyword {
+  key: string;
+  term: string;
+  group: KeywordGroup;
+  groupBreakdown: Record<KeywordGroup, number>;
+  requiredCount: number;
+  plusCount: number;
+  vacancyCount: number;
+  vacancyShare: number;
+  vacancyIds: string[];
+  aliasesMatched: string[];
+  inResume: boolean;
+  matchedByAlias?: string;
+}
+
+export interface AggregatedTag {
+  key: string;
+  tag: string;
+  vacancyCount: number;
+  vacancyShare: number;
+  vacancyIds: string[];
+  aliasesMatched: string[];
+  inResume: boolean;
+  matchedByAlias?: string;
+}
+
+export interface TitleStatRow {
+  title: string;
+  normalized: string;
+  count: number;
+  share: number;
+  vacancyIds: string[];
+}
+
+export interface GradeStatRow {
+  grade: string;
+  count: number;
+  share: number;
+}
+
+export interface TitlePatternRow {
+  phrase: string;
+  count: number;
+  share: number;
+}
+
+export interface TitleStatistics {
+  totalVacancies: number;
+  exactTitles: TitleStatRow[];
+  grades: GradeStatRow[];
+  commonPatterns: TitlePatternRow[];
+  recommendedHeadlines: string[];
+}
+
+export interface AnalyticsSummary {
+  totalVacancies: number;
+  analyzedVacancies: number;
+  pendingVacancies: number;
+  failedVacancies: number;
+  vacanciesWithTags: number;
+  isIncomplete: boolean;
+  textKeywords: AggregatedKeyword[];
+  hhTags: AggregatedTag[];
+  titleStats: TitleStatistics;
+}
+
+export interface CollectRequestPayload {
+  mode: 'search' | 'urls';
+  query?: string;
+  area?: string;
+  experience?: string;
+  limit?: number;
+  urls?: string[];
+  includeSimilar?: boolean;
+  similarPerVacancy?: number;
+}
+
+export interface ManualVacancyPayload {
+  title: string;
+  company?: string;
+  area?: string;
+  experience?: string;
+  url?: string;
+  description: string;
+  keySkills: string[];
+}
+
+export type AllowedGeminiModel = 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
+
+export type GeminiModelHealth = 'unknown' | 'ok' | 'quota_exhausted' | 'rate_limited' | 'error';
+
+export type GeminiQuotaScope = 'daily' | 'minute' | 'unknown';
+
+export interface GeminiModelUsageState {
+  model: AllowedGeminiModel;
+  requestsToday: number;
+  tokensToday: number;
+  requestsLastMinute: number;
+  dailyLimit: number;
+  remainingEstimate: number;
+  lastStatus: GeminiModelHealth;
+  quotaScope?: GeminiQuotaScope;
+  lastCheckedAt?: string;
+  lastError?: string;
+}
+
+export interface GeminiUsageSnapshot {
+  usageDateUtc: string;
+  models: Record<AllowedGeminiModel, GeminiModelUsageState>;
+}
+
+export interface AnalysisEstimate {
+  model: AllowedGeminiModel;
+  batchSize: number;
+  totalTarget: number;
+  cachedCount: number;
+  uncachedCount: number;
+  requiredRequests: number;
+  estimatedInputTokens: number;
+  remainingEstimate: number;
+  dailyLimit: number;
+  modelStatus: GeminiModelHealth;
+  willExceedLimit: boolean;
+  shortfallRequests: number;
+  maxVacanciesWithinLimit: number;
+}
+
+export interface AnalyzeRequestPayload {
+  onlyFailedOrPending?: boolean;
+  vacancyIds?: string[];
+  batchSize?: number;
+  delayMs?: number;
+  forceReanalyze?: boolean;
+  model?: AllowedGeminiModel;
+  maxRequests?: number;
+}

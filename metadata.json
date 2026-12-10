@@ -1,0 +1,6 @@
+{
+  "name": "ВакансияРадар — Анализ вакансий hh.ru и подбор резюме",
+  "description": "Локальное веб-приложение для сбора вакансий hh.ru, пакетного извлечения требований через Gemini API, сравнения с резюме без ложных совпадений и выгрузки в Excel и CSV.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
