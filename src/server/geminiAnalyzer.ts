@@ -748,16 +748,34 @@ export async function analyzeVacancyBatch(
   };
 }
 
+export interface SplitRecoveryResult extends BatchExtractionResult {
+  splitCount: number;
+  failedVacancyErrors: Map<string, unknown>;
+  lastError?: unknown;
+}
+
+function isFatalBatchStopError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof Error && err.name === 'AbortError') return true;
+  const classified = classifyGeminiError(err);
+  return (
+    classified.reason === 'ai_location_blocked' ||
+    classified.reason === 'missing_api_key' ||
+    (classified.reason === 'ai_quota' && classified.health === 'quota_exhausted')
+  );
+}
+
 /**
  * Executes a batch call and automatically splits the batch in half and retries both halves
  * whenever the model returns a truncated / unparseable JSON response.
+ * Always preserves results from whichever half succeeded even if the other half fails.
  */
 export async function executeBatchWithSplitRecovery(params: {
   batch: Vacancy[];
   runBatch: (subBatch: Vacancy[]) => Promise<BatchExtractionResult>;
   onSplit?: (originalSize: number, leftSize: number, rightSize: number, err: unknown) => void;
   signal?: AbortSignal;
-}): Promise<BatchExtractionResult & { splitCount: number }> {
+}): Promise<SplitRecoveryResult> {
   const { batch, runBatch, onSplit, signal } = params;
   if (signal?.aborted) {
     throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
@@ -765,7 +783,7 @@ export async function executeBatchWithSplitRecovery(params: {
 
   try {
     const res = await runBatch(batch);
-    return { ...res, splitCount: 0 };
+    return { ...res, splitCount: 0, failedVacancyErrors: new Map() };
   } catch (err) {
     if (batch.length > 1 && isTruncatedJsonError(err)) {
       const mid = Math.ceil(batch.length / 2);
@@ -773,28 +791,94 @@ export async function executeBatchWithSplitRecovery(params: {
       const right = batch.slice(mid);
       onSplit?.(batch.length, left.length, right.length, err);
 
-      const leftRes = await executeBatchWithSplitRecovery({
-        batch: left,
-        runBatch,
-        onSplit,
-        signal,
-      });
-      const rightRes = await executeBatchWithSplitRecovery({
-        batch: right,
-        runBatch,
-        onSplit,
-        signal,
-      });
+      const merged = new Map<string, ExtractedKeyword[]>();
+      const failedVacancyErrors = new Map<string, unknown>();
+      let totalTokens = 0;
+      let splitCount = 1;
+      let lastError: unknown;
+      let stopRight = false;
 
-      const merged = new Map<string, ExtractedKeyword[]>(leftRes.resultsByVacancyId);
-      for (const [id, kw] of rightRes.resultsByVacancyId.entries()) {
-        merged.set(id, kw);
+      try {
+        const leftRes = await executeBatchWithSplitRecovery({
+          batch: left,
+          runBatch,
+          onSplit,
+          signal,
+        });
+        for (const [id, kw] of leftRes.resultsByVacancyId.entries()) {
+          merged.set(id, kw);
+        }
+        for (const [id, subErr] of leftRes.failedVacancyErrors.entries()) {
+          failedVacancyErrors.set(id, subErr);
+        }
+        totalTokens += leftRes.totalTokens;
+        splitCount += leftRes.splitCount;
+        if (leftRes.lastError !== undefined) {
+          lastError = leftRes.lastError;
+          if (isFatalBatchStopError(leftRes.lastError)) {
+            stopRight = true;
+          }
+        }
+      } catch (leftErr) {
+        lastError = leftErr;
+        for (const v of left) {
+          failedVacancyErrors.set(v.id, leftErr);
+        }
+        if (isFatalBatchStopError(leftErr)) {
+          stopRight = true;
+          for (const v of right) {
+            failedVacancyErrors.set(v.id, leftErr);
+          }
+        }
       }
-      return {
-        resultsByVacancyId: merged,
-        totalTokens: leftRes.totalTokens + rightRes.totalTokens,
-        splitCount: 1 + leftRes.splitCount + rightRes.splitCount,
-      };
+
+      if (!stopRight) {
+        if (signal?.aborted) {
+          const abortErr = Object.assign(new Error('Aborted'), { name: 'AbortError' });
+          lastError = abortErr;
+          for (const v of right) {
+            failedVacancyErrors.set(v.id, abortErr);
+          }
+        } else {
+          try {
+            const rightRes = await executeBatchWithSplitRecovery({
+              batch: right,
+              runBatch,
+              onSplit,
+              signal,
+            });
+            for (const [id, kw] of rightRes.resultsByVacancyId.entries()) {
+              merged.set(id, kw);
+            }
+            for (const [id, subErr] of rightRes.failedVacancyErrors.entries()) {
+              failedVacancyErrors.set(id, subErr);
+            }
+            totalTokens += rightRes.totalTokens;
+            splitCount += rightRes.splitCount;
+            if (rightRes.lastError !== undefined) {
+              lastError = rightRes.lastError;
+            }
+          } catch (rightErr) {
+            lastError = rightErr;
+            for (const v of right) {
+              failedVacancyErrors.set(v.id, rightErr);
+            }
+          }
+        }
+      }
+
+      // If at least one vacancy succeeded in either half, return partial results so nothing is lost
+      if (merged.size > 0) {
+        return {
+          resultsByVacancyId: merged,
+          totalTokens,
+          splitCount,
+          failedVacancyErrors,
+          lastError,
+        };
+      }
+
+      throw lastError ?? err;
     }
     throw err;
   }

@@ -1,6 +1,12 @@
 import * as XLSX from 'xlsx';
 import { KEYWORD_GROUP_LABELS } from './constants';
-import type { AnalyticsSummary, RunNotice, SynonymGroup, Vacancy } from './types';
+import type { AnalyticsSummary, ResumeMatchStatus, RunNotice, SynonymGroup, Vacancy } from './types';
+
+export function formatResumeStatusRu(status: ResumeMatchStatus): string {
+  if (status === 'present') return 'Есть';
+  if (status === 'similar') return 'Похоже, проверь';
+  return 'Нет';
+}
 
 /**
  * Prevents spreadsheet formula injection while keeping pure numeric values untouched.
@@ -65,11 +71,11 @@ export function buildTwoColumnCsv(analytics: AnalyticsSummary): string {
       kw ? kw.plusCount : '',
       kw ? kw.vacancyCount : '',
       kw ? kw.vacancyShare.toString().replace('.', ',') : '',
-      kw ? (kw.inResume ? 'Да' : 'Нет') : '',
+      kw ? formatResumeStatusRu(kw.resumeStatus) : '',
       tag ? tag.tag : '',
       tag ? tag.vacancyCount : '',
       tag ? tag.vacancyShare.toString().replace('.', ',') : '',
-      tag ? (tag.inResume ? 'Да' : 'Нет') : '',
+      tag ? formatResumeStatusRu(tag.resumeStatus) : '',
     ]);
   }
 
@@ -77,15 +83,16 @@ export function buildTwoColumnCsv(analytics: AnalyticsSummary): string {
 }
 
 export function buildMissingResumeCsv(analytics: AnalyticsSummary): string {
-  const header = ['Источник', 'Навык / требование', 'Группа', 'Обязательно (вак.)', 'Будет плюсом (вак.)', 'Всего вакансий', 'Доля (%)'];
+  const header = ['Источник', 'Навык / требование', 'Группа', 'Статус в резюме', 'Обязательно (вак.)', 'Будет плюсом (вак.)', 'Всего вакансий', 'Доля (%)'];
   const rows: Array<Array<string | number>> = [header];
 
   for (const kw of analytics.textKeywords) {
-    if (kw.inResume) continue;
+    if (kw.resumeStatus === 'present') continue;
     rows.push([
       'Описание (ИИ)',
       kw.term,
       KEYWORD_GROUP_LABELS[kw.group],
+      formatResumeStatusRu(kw.resumeStatus),
       kw.requiredCount,
       kw.plusCount,
       kw.vacancyCount,
@@ -94,11 +101,12 @@ export function buildMissingResumeCsv(analytics: AnalyticsSummary): string {
   }
 
   for (const tag of analytics.hhTags) {
-    if (tag.inResume) continue;
+    if (tag.resumeStatus === 'present') continue;
     rows.push([
       'Тег hh.ru',
       tag.tag,
       'Ключевой навык hh.ru',
+      formatResumeStatusRu(tag.resumeStatus),
       '',
       '',
       tag.vacancyCount,
@@ -147,23 +155,23 @@ export function buildExcelWorkbookBytes(params: {
       kw ? kw.plusCount : '',
       kw ? kw.vacancyCount : '',
       kw ? kw.vacancyShare : '',
-      kw ? (kw.inResume ? 'Да' : 'Нет') : '',
+      kw ? formatResumeStatusRu(kw.resumeStatus) : '',
       tag ? sanitizeSpreadsheetCell(tag.tag) : '',
       tag ? tag.vacancyCount : '',
       tag ? tag.vacancyShare : '',
-      tag ? (tag.inResume ? 'Да' : 'Нет') : '',
+      tag ? formatResumeStatusRu(tag.resumeStatus) : '',
     ]);
   }
   const wsTwoCol = XLSX.utils.aoa_to_sheet(twoColData);
   wsTwoCol['!cols'] = [
-    { wch: 34 }, { wch: 20 }, { wch: 13 }, { wch: 14 }, { wch: 16 }, { wch: 11 }, { wch: 14 },
-    { wch: 28 }, { wch: 15 }, { wch: 15 }, { wch: 14 },
+    { wch: 34 }, { wch: 20 }, { wch: 13 }, { wch: 14 }, { wch: 16 }, { wch: 11 }, { wch: 18 },
+    { wch: 28 }, { wch: 15 }, { wch: 15 }, { wch: 18 },
   ];
   XLSX.utils.book_append_sheet(wb, wsTwoCol, 'Два столбца');
 
   // Sheet 2: Keywords from descriptions
   const kwRows: Array<Array<string | number>> = [
-    ['Слово / фраза', 'Группа', 'Обязательно (вак.)', 'Будет плюсом (вак.)', 'Всего вакансий', 'Доля (%)', 'В резюме', 'Склеенные синонимы'],
+    ['Слово / фраза', 'Группа', 'Обязательно (вак.)', 'Будет плюсом (вак.)', 'Всего вакансий', 'Доля (%)', 'В резюме', 'Фраза из резюме', 'Склеенные синонимы'],
     ...analytics.textKeywords.map((kw) => [
       sanitizeSpreadsheetCell(kw.term),
       KEYWORD_GROUP_LABELS[kw.group],
@@ -171,27 +179,29 @@ export function buildExcelWorkbookBytes(params: {
       kw.plusCount,
       kw.vacancyCount,
       kw.vacancyShare,
-      kw.inResume ? 'Да' : 'Нет',
+      formatResumeStatusRu(kw.resumeStatus),
+      sanitizeSpreadsheetCell(kw.resumeSnippet ?? ''),
       sanitizeSpreadsheetCell(kw.aliasesMatched.join(', ')),
     ]),
   ];
   const wsKw = XLSX.utils.aoa_to_sheet(kwRows);
-  wsKw['!cols'] = [{ wch: 36 }, { wch: 20 }, { wch: 18 }, { wch: 18 }, { wch: 15 }, { wch: 11 }, { wch: 12 }, { wch: 28 }];
+  wsKw['!cols'] = [{ wch: 36 }, { wch: 20 }, { wch: 18 }, { wch: 18 }, { wch: 15 }, { wch: 11 }, { wch: 18 }, { wch: 40 }, { wch: 28 }];
   XLSX.utils.book_append_sheet(wb, wsKw, 'Слова из описаний');
 
   // Sheet 3: hh.ru Key Skill Tags
   const tagRows: Array<Array<string | number>> = [
-    ['Тег hh.ru', 'Вакансий', 'Доля (%)', 'В резюме', 'Склеенные синонимы'],
+    ['Тег hh.ru', 'Вакансий', 'Доля (%)', 'В резюме', 'Фраза из резюме', 'Склеенные синонимы'],
     ...analytics.hhTags.map((t) => [
       sanitizeSpreadsheetCell(t.tag),
       t.vacancyCount,
       t.vacancyShare,
-      t.inResume ? 'Да' : 'Нет',
+      formatResumeStatusRu(t.resumeStatus),
+      sanitizeSpreadsheetCell(t.resumeSnippet ?? ''),
       sanitizeSpreadsheetCell(t.aliasesMatched.join(', ')),
     ]),
   ];
   const wsTags = XLSX.utils.aoa_to_sheet(tagRows);
-  wsTags['!cols'] = [{ wch: 30 }, { wch: 12 }, { wch: 12 }, { wch: 12 }, { wch: 28 }];
+  wsTags['!cols'] = [{ wch: 30 }, { wch: 12 }, { wch: 12 }, { wch: 18 }, { wch: 40 }, { wch: 28 }];
   XLSX.utils.book_append_sheet(wb, wsTags, 'Теги hh.ru');
 
   // Sheet 4: Job Titles
@@ -230,7 +240,17 @@ export function buildExcelWorkbookBytes(params: {
   ];
   XLSX.utils.book_append_sheet(wb, wsVac, 'Вакансии');
 
-  // Sheet 6: Completeness report & dictionaries
+  // Sheet 6: Completeness report, 3-status resume coverage, & dictionaries
+  const kwTotal = analytics.textKeywords.length;
+  const kwPresent = analytics.textKeywords.filter((k) => k.resumeStatus === 'present').length;
+  const kwSimilar = analytics.textKeywords.filter((k) => k.resumeStatus === 'similar').length;
+  const kwAbsent = analytics.textKeywords.filter((k) => k.resumeStatus === 'absent').length;
+  const tagTotal = analytics.hhTags.length;
+  const tagPresent = analytics.hhTags.filter((t) => t.resumeStatus === 'present').length;
+  const tagSimilar = analytics.hhTags.filter((t) => t.resumeStatus === 'similar').length;
+  const tagAbsent = analytics.hhTags.filter((t) => t.resumeStatus === 'absent').length;
+  const pct = (n: number, d: number) => (d > 0 ? Math.round((n / d) * 1000) / 10 : 0);
+
   const reportRows: Array<Array<string | number>> = [
     ['Показатель', 'Значение'],
     ['Дата выгрузки', new Date().toLocaleString('ru-RU')],
@@ -239,13 +259,23 @@ export function buildExcelWorkbookBytes(params: {
     ['Ожидают разбора', analytics.pendingVacancies],
     ['С ошибкой разбора', analytics.failedVacancies],
     ['Полнота данных', analytics.isIncomplete ? 'НЕПОЛНЫЕ ДАННЫЕ (не все вакансии разобраны)' : 'Все собранные вакансии разобраны'],
+    ['Резюме — слова из описаний: Есть (шт.)', kwPresent],
+    ['Резюме — слова из описаний: Есть (%)', pct(kwPresent, kwTotal)],
+    ['Резюме — слова из описаний: Похоже, проверь (шт.)', kwSimilar],
+    ['Резюме — слова из описаний: Похоже, проверь (%)', pct(kwSimilar, kwTotal)],
+    ['Резюме — слова из описаний: Нет (шт.)', kwAbsent],
+    ['Резюме — теги hh.ru: Есть (шт.)', tagPresent],
+    ['Резюме — теги hh.ru: Есть (%)', pct(tagPresent, tagTotal)],
+    ['Резюме — теги hh.ru: Похоже, проверь (шт.)', tagSimilar],
+    ['Резюме — теги hh.ru: Похоже, проверь (%)', pct(tagSimilar, tagTotal)],
+    ['Резюме — теги hh.ru: Нет (шт.)', tagAbsent],
     ['Последний сбор', lastCollectionNotice ? `${lastCollectionNotice.message} (${lastCollectionNotice.completedCount}/${lastCollectionNotice.expectedCount})` : 'Нет данных'],
     ['Последний ИИ-разбор', lastAnalysisNotice ? `${lastAnalysisNotice.message} (${lastAnalysisNotice.completedCount}/${lastAnalysisNotice.expectedCount})` : 'Нет данных'],
     ['Активные стоп-слова', sanitizeSpreadsheetCell(stopWords.join('; '))],
     ['Группы синонимов', sanitizeSpreadsheetCell(synonymGroups.map((g) => `${g.canonical} = ${g.aliases.join(', ')}`).join(' | '))],
   ];
   const wsReport = XLSX.utils.aoa_to_sheet(reportRows);
-  wsReport['!cols'] = [{ wch: 28 }, { wch: 76 }];
+  wsReport['!cols'] = [{ wch: 46 }, { wch: 76 }];
   XLSX.utils.book_append_sheet(wb, wsReport, 'Отчёт и полнота');
 
   const out = XLSX.write(wb, { type: 'array', bookType: 'xlsx' });

@@ -44,6 +44,7 @@ export interface CollectionRunnerDeps {
   fetchVacancyDetail: typeof fetchHhVacancyDetails;
   fetchSimilarIds: typeof fetchSimilarVacancyIds;
   upsertVacancies: (items: Vacancy[]) => void;
+  replaceVacancies: (items: Vacancy[]) => void;
   recordNotice: (notice: RunNotice) => void;
   sleep: (ms: number, signal: AbortSignal) => Promise<boolean>;
 }
@@ -129,6 +130,41 @@ function upsertVacanciesIntoWorkspace(newItems: Vacancy[]): void {
   saveWorkspace(ws);
 }
 
+function replaceVacanciesInWorkspace(newItems: Vacancy[]): void {
+  const ws = loadWorkspace();
+  const prevCount = ws.vacancies.length;
+  const prevById = new Map<string, Vacancy>();
+  for (const v of ws.vacancies) {
+    prevById.set(v.id, v);
+  }
+  const nextVacancies: Vacancy[] = newItems.map((incoming) => {
+    const existing = prevById.get(incoming.id);
+    if (existing && existing.analysisStatus === 'done' && existing.description === incoming.description) {
+      return {
+        ...incoming,
+        analysisStatus: existing.analysisStatus,
+        analyzedAt: existing.analyzedAt,
+        promptVersion: existing.promptVersion,
+        descriptionTruncated: existing.descriptionTruncated,
+        truncatedFromChars: existing.truncatedFromChars,
+        extractedKeywords: existing.extractedKeywords,
+        fromCache: existing.fromCache,
+      };
+    }
+    return incoming;
+  });
+  ws.vacancies = nextVacancies;
+  ws.lastAnalysisNotice = null;
+  saveWorkspace(ws);
+  appendActivityLog({
+    category: 'workspace',
+    level: 'info',
+    action: 'vacancies.replace_on_first_collected',
+    message: `Предыдущая выборка (${prevCount} вак.) заменена после получения первой новой вакансии.`,
+    details: { removedCount: prevCount, initialNewCount: nextVacancies.length },
+  });
+}
+
 function recordCollectionNotice(notice: RunNotice): void {
   const ws = loadWorkspace();
   ws.lastCollectionNotice = notice;
@@ -150,21 +186,8 @@ export function startCollectionJob(payload: CollectRequestPayload): {
     return { started: false, error: 'Уже выполняется другая задача. Дождитесь завершения или нажмите «Стоп».' };
   }
 
-  if (payload.replaceExisting) {
-    const ws = loadWorkspace();
-    const removedCount = ws.vacancies.length;
-    ws.vacancies = [];
-    ws.lastCollectionNotice = null;
-    ws.lastAnalysisNotice = null;
-    saveWorkspace(ws);
-    appendActivityLog({
-      category: 'workspace',
-      level: 'info',
-      action: 'vacancies.replace_before_collect',
-      message: `Предыдущая выборка очищена перед новым сбором (удалено ${removedCount} вак.).`,
-      details: { removedCount },
-    });
-  }
+  // Note: replaceExisting is intentionally deferred inside runCollection until at least one new vacancy is fetched,
+  // so old vacancies are never lost if search fails or hits a captcha before fetching anything.
 
   const controller = new AbortController();
   activeAbortController = controller;
@@ -212,6 +235,7 @@ export async function runCollection(
     fetchVacancyDetail: depsOverrides?.fetchVacancyDetail ?? fetchHhVacancyDetails,
     fetchSimilarIds: depsOverrides?.fetchSimilarIds ?? fetchSimilarVacancyIds,
     upsertVacancies: depsOverrides?.upsertVacancies ?? upsertVacanciesIntoWorkspace,
+    replaceVacancies: depsOverrides?.replaceVacancies ?? replaceVacanciesInWorkspace,
     recordNotice: depsOverrides?.recordNotice ?? recordCollectionNotice,
     sleep: depsOverrides?.sleep ?? sleepWithAbort,
   };
@@ -222,6 +246,17 @@ export async function runCollection(
   let expectedPrimary = limit;
   let stopReason: IncompleteReason | undefined;
   let warningMessage: string | undefined;
+  let searchNetworkError: string | undefined;
+  let hasReplacedExisting = false;
+
+  const persistCollectedVacancy = (vacancy: Vacancy) => {
+    if (payload.replaceExisting && !hasReplacedExisting) {
+      hasReplacedExisting = true;
+      deps.replaceVacancies([vacancy]);
+    } else {
+      deps.upsertVacancies([vacancy]);
+    }
+  };
 
   const selectedAreas = normalizeAreaIds(payload.areas, payload.area);
   const experience = (payload.experience ?? '').trim();
@@ -308,13 +343,14 @@ export async function runCollection(
 
         if (!res.ok) {
           stopReason = 'network_error';
-          warningMessage = `hh.ru вернул ошибку (${res.error || res.status}). Вы можете вставить ссылки или текст вакансий вручную.`;
+          searchNetworkError = String(res.error || res.status);
+          warningMessage = `hh.ru вернул сетевую ошибку на странице поиска ${page + 1} (${searchNetworkError}). Вы можете вставить ссылки или текст вакансий вручную.`;
           appendActivityLog({
             category: 'hh',
             level: 'error',
             action: 'hh.search.error',
-            message: `Ошибка HTTP при поиске hh.ru (стр. ${page + 1}): ${res.error || res.status}`,
-            details: { page: page + 1, status: res.status, error: res.error, url: searchUrl },
+            message: `Ошибка HTTP при поиске hh.ru (стр. ${page + 1}): ${searchNetworkError}`,
+            details: { page: page + 1, status: res.status, error: res.error, url: searchUrl, queuedSoFar: primaryQueue.length },
           });
           break;
         }
@@ -353,7 +389,10 @@ export async function runCollection(
         }
       }
 
-      expectedPrimary = Math.max(primaryQueue.length, collectedPrimary);
+      expectedPrimary =
+        stopReason === 'network_error'
+          ? Math.max(limit, primaryQueue.length, collectedPrimary)
+          : Math.max(primaryQueue.length, collectedPrimary);
     }
 
     const totalPlanned = primaryQueue.length + similarLimit;
@@ -365,8 +404,12 @@ export async function runCollection(
     const collectedSeeds: Array<{ hhId: string; title: string }> = [];
 
     // Phase 1: Fetch full details (description + ALL key skills) for primary vacancies.
-    // CRITICAL: If search pagination hit a captcha/block/error, stop immediately and do NOT open queued vacancies.
-    if (!stopReason && !signal.aborted) {
+    // CRITICAL: If search pagination hit a captcha/block/rate_limit/user-stop, stop immediately (0 detail fetches).
+    // On an ordinary search-page network_error, still load already-found vacancies and report incomplete collection.
+    const canFetchPrimaryQueue =
+      !signal.aborted && (!stopReason || stopReason === 'network_error');
+
+    if (canFetchPrimaryQueue) {
       for (let i = 0; i < primaryQueue.length; i += 1) {
         if (signal.aborted) {
           stopReason = 'stopped_by_user';
@@ -395,7 +438,7 @@ export async function runCollection(
         }
 
         if (detail.vacancy) {
-          deps.upsertVacancies([detail.vacancy]);
+          persistCollectedVacancy(detail.vacancy);
           collectedPrimary += 1;
           collectedSeeds.push({ hhId: item.hhId, title: detail.vacancy.title });
         } else {
@@ -422,6 +465,10 @@ export async function runCollection(
             break;
           }
         }
+      }
+
+      if (stopReason === 'network_error' && searchNetworkError && primaryQueue.length > 0) {
+        warningMessage = `Сбор неполный: на странице поиска hh.ru произошла сетевая ошибка (${searchNetworkError}). Загружено ${collectedPrimary} из ${primaryQueue.length} уже найденных вакансий.`;
       }
     }
 
@@ -533,7 +580,7 @@ export async function runCollection(
           }
 
           if (detail.vacancy) {
-            deps.upsertVacancies([detail.vacancy]);
+            persistCollectedVacancy(detail.vacancy);
             collectedSimilar += 1;
           } else {
             failedCount += 1;
@@ -849,10 +896,13 @@ export async function runAnalysis(
         }
 
         let batchMap: Map<string, Vacancy['extractedKeywords']> | null = null;
+        let batchFailedErrors: Map<string, unknown> | null = null;
+        let batchPartialLastError: unknown;
         let lastErrInfo: ReturnType<typeof classifyGeminiError> | null = null;
 
         // Smart retry for transient RPM 429 / 503 (honors Google retryDelay;
-        // never retries daily RPD exhaustion or unsupported location; splits batch in half on truncated JSON).
+        // never retries daily RPD exhaustion or unsupported location; splits batch in half on truncated JSON
+        // and preserves any successful half even if the other half fails).
         for (let attempt = 0; attempt < 3; attempt += 1) {
           if (signal.aborted) {
             stopReason = 'stopped_by_user';
@@ -905,11 +955,16 @@ export async function runAnalysis(
 
             const durationMs = Date.now() - reqStartedAt;
             batchMap = batchResult.resultsByVacancyId;
+            batchFailedErrors = batchResult.failedVacancyErrors;
+            batchPartialLastError = batchResult.lastError;
             appendActivityLog({
               category: 'gemini',
-              level: 'info',
+              level: batchResult.failedVacancyErrors.size > 0 ? 'warn' : 'info',
               action: 'gemini.batch.ok',
-              message: `Пакет ${bIdx + 1}/${batches.length} (${model}) разобран за ${(durationMs / 1000).toFixed(1)}с: ${batch.length} вак., ${batchResult.totalTokens} токенов${batchResult.splitCount > 0 ? ` (разделений из-за обрыва JSON: ${batchResult.splitCount})` : ''}.`,
+              message:
+                batchResult.failedVacancyErrors.size > 0
+                  ? `Пакет ${bIdx + 1}/${batches.length} (${model}) разобран частично за ${(durationMs / 1000).toFixed(1)}с: сохранено ${batchResult.resultsByVacancyId.size} из ${batch.length} вак., ошибок в частях: ${batchResult.failedVacancyErrors.size}.`
+                  : `Пакет ${bIdx + 1}/${batches.length} (${model}) разобран за ${(durationMs / 1000).toFixed(1)}с: ${batch.length} вак., ${batchResult.totalTokens} токенов${batchResult.splitCount > 0 ? ` (разделений из-за обрыва JSON: ${batchResult.splitCount})` : ''}.`,
               details: {
                 model,
                 batchIndex: bIdx + 1,
@@ -918,6 +973,7 @@ export async function runAnalysis(
                 attempt: attempt + 1,
                 totalTokens: batchResult.totalTokens,
                 splitCount: batchResult.splitCount,
+                partialFailures: batchResult.failedVacancyErrors.size,
                 durationMs,
               },
             });
@@ -1009,6 +1065,7 @@ export async function runAnalysis(
           }
         } else {
           // Persist every vacancy in the batch immediately + write to disk cache
+          // (including the successful half when the other half failed after a JSON split)
           const ws = deps.loadWs();
           for (const v of batch) {
             const extracted = batchMap.get(v.id);
@@ -1028,8 +1085,12 @@ export async function runAnalysis(
               deps.setCached(computeDescriptionHash(v.description, model), model, extracted);
               completed += 1;
             } else {
+              const partErr = batchFailedErrors?.get(v.id);
+              const partErrMsg = partErr
+                ? classifyGeminiError(partErr).message
+                : 'Модель не вернула ключевые слова для этой вакансии. Нажмите «Повторить неудачные».';
               found.analysisStatus = 'failed';
-              found.analysisError = 'Модель не вернула ключевые слова для этой вакансии. Нажмите «Повторить неудачные».';
+              found.analysisError = partErrMsg;
               failed += 1;
             }
           }
@@ -1038,6 +1099,24 @@ export async function runAnalysis(
           if (activeJob) {
             activeJob.completed = completed;
             activeJob.failed = failed;
+          }
+
+          if (batchPartialLastError !== undefined) {
+            if (batchPartialLastError instanceof Error && batchPartialLastError.name === 'AbortError') {
+              stopReason = 'stopped_by_user';
+              warningMessage = `ИИ-разбор остановлен пользователем. Разобрано ${completed} из ${targetIds.length} вакансий.`;
+              break;
+            }
+            const partialClassified = classifyGeminiError(batchPartialLastError);
+            if (
+              partialClassified.reason === 'ai_quota' ||
+              partialClassified.reason === 'missing_api_key' ||
+              partialClassified.reason === 'ai_location_blocked'
+            ) {
+              stopReason = partialClassified.reason;
+              warningMessage = partialClassified.message;
+              break;
+            }
           }
         }
 

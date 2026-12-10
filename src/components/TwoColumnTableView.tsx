@@ -29,7 +29,7 @@ export function TwoColumnTableView({
   const [searchTerm, setSearchTerm] = useState('');
   const [groupFilter, setGroupFilter] = useState<'all' | KeywordGroup>('all');
   const [levelFilter, setLevelFilter] = useState<'all' | 'required' | 'plus'>('all');
-  const [resumeFilter, setResumeFilter] = useState<'all' | 'matched' | 'missing'>('all');
+  const [resumeFilter, setResumeFilter] = useState<'all' | 'matched' | 'similar' | 'missing'>('all');
   const [minFreq, setMinFreq] = useState(1);
 
   // Quick merge modal state
@@ -52,8 +52,9 @@ export function TwoColumnTableView({
       if (groupFilter !== 'all' && item.group !== groupFilter) return false;
       if (levelFilter === 'required' && item.requiredCount === 0) return false;
       if (levelFilter === 'plus' && item.plusCount === 0) return false;
-      if (resumeFilter === 'matched' && !item.inResume) return false;
-      if (resumeFilter === 'missing' && item.inResume) return false;
+      if (resumeFilter === 'matched' && item.resumeStatus !== 'present') return false;
+      if (resumeFilter === 'similar' && item.resumeStatus !== 'similar') return false;
+      if (resumeFilter === 'missing' && item.resumeStatus !== 'absent') return false;
       if (normSearch) {
         const hay = `${item.term} ${item.aliasesMatched.join(' ')}`;
         if (!normalizeText(hay).includes(normSearch)) return false;
@@ -66,8 +67,9 @@ export function TwoColumnTableView({
     const normSearch = normalizeText(searchTerm);
     return analytics.hhTags.filter((item) => {
       if (item.vacancyCount < minFreq) return false;
-      if (resumeFilter === 'matched' && !item.inResume) return false;
-      if (resumeFilter === 'missing' && item.inResume) return false;
+      if (resumeFilter === 'matched' && item.resumeStatus !== 'present') return false;
+      if (resumeFilter === 'similar' && item.resumeStatus !== 'similar') return false;
+      if (resumeFilter === 'missing' && item.resumeStatus !== 'absent') return false;
       if (normSearch) {
         const hay = `${item.tag} ${item.aliasesMatched.join(' ')}`;
         if (!normalizeText(hay).includes(normSearch)) return false;
@@ -112,8 +114,9 @@ export function TwoColumnTableView({
             <div className="flex items-center gap-1 rounded-md bg-slate-100 p-1" role="group" aria-label="Фильтр по наличию в резюме">
               {([
                 ['all', 'Все'],
-                ['missing', 'Не хватает'],
-                ['matched', 'Есть в резюме'],
+                ['missing', 'Нет'],
+                ['similar', 'Похоже'],
+                ['matched', 'Есть'],
               ] as const).map(([val, label]) => (
                 <button
                   key={val}
@@ -313,8 +316,12 @@ export function TwoColumnTableView({
                         <span className="ml-1.5 text-slate-500">{kw.vacancyShare}%</span>
                       </td>
                       <td className="px-2 py-2.5 whitespace-nowrap">
-                        {kw.inResume ? (
+                        {kw.resumeStatus === 'present' ? (
                           <span className="font-medium text-emerald-700">Есть</span>
+                        ) : kw.resumeStatus === 'similar' ? (
+                          <span className="font-medium text-amber-700" title={kw.resumeSnippet}>
+                            Похоже, проверь
+                          </span>
                         ) : (
                           <span className="font-medium text-red-700">Нет</span>
                         )}
@@ -406,8 +413,12 @@ export function TwoColumnTableView({
                         <span className="ml-1.5 text-slate-500">{tag.vacancyShare}%</span>
                       </td>
                       <td className="px-2 py-2.5 whitespace-nowrap">
-                        {tag.inResume ? (
+                        {tag.resumeStatus === 'present' ? (
                           <span className="font-medium text-emerald-700">Есть</span>
+                        ) : tag.resumeStatus === 'similar' ? (
+                          <span className="font-medium text-amber-700" title={tag.resumeSnippet}>
+                            Похоже, проверь
+                          </span>
                         ) : (
                           <span className="font-medium text-red-700">Нет</span>
                         )}

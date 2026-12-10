@@ -1,4 +1,4 @@
-import type { SynonymGroup } from './types';
+import type { ResumeMatchStatus, SynonymGroup } from './types';
 
 /**
  * Normalizes a string for case-insensitive and Cyrillic ё/е-agnostic matching,
@@ -15,6 +15,37 @@ export function normalizeText(input: string): string {
 
 function escapeRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const EMAIL_REGEX = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
+const PROTOCOL_URL_REGEX = /(?:https?|ftp):\/\/[^\s<>()[\]"']+/gi;
+const WWW_URL_REGEX = /(?<![\p{L}\p{N}_])www\.[^\s<>()[\]"']+/giu;
+const DOMAIN_WITH_PATH_REGEX =
+  /(?<![\p{L}\p{N}_@.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:ru|com|org|net|io|dev|me|pro|app|ai|gg|by|kz|ua|info|co|tv|su|be|рф)\/[^\s<>()[\]"']*/giu;
+const BARE_DOMAIN_REGEX =
+  /(?<![\p{L}\p{N}_@.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:ru|com|org|by|kz|ua|su|info|рф)(?![\p{L}\p{N}_./-])/giu;
+
+/**
+ * Strips email addresses and URLs from resume text while preserving technical names
+ * such as ".NET", "ASP.NET", "Node.js", "Vue.js", "Socket.IO".
+ */
+export function stripEmailsAndUrls(input: string): string {
+  return input
+    .replace(EMAIL_REGEX, (m) => ' '.repeat(m.length))
+    .replace(PROTOCOL_URL_REGEX, (m) => ' '.repeat(m.length))
+    .replace(WWW_URL_REGEX, (m) => ' '.repeat(m.length))
+    .replace(DOMAIN_WITH_PATH_REGEX, (m) => ' '.repeat(m.length))
+    .replace(BARE_DOMAIN_REGEX, (m) => ' '.repeat(m.length));
+}
+
+function prepareResumeForSearch(resumeText: string): { display: string; normalized: string } {
+  const sanitized = stripEmailsAndUrls(resumeText);
+  const display = sanitized
+    .replace(/[\u00A0\t\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const normalized = display.toLowerCase().replace(/ё/g, 'е');
+  return { display, normalized };
 }
 
 /**
@@ -35,7 +66,6 @@ export function buildTermBoundaryRegex(rawTerm: string): RegExp | null {
     return null;
   }
 
-  // Allow flexible whitespace between words in multi-word phrases
   let pattern = escapeRegExp(normalized).replace(/\\ /g, '[\\s\\u00A0]+');
 
   // Allow attached version digits (e.g. "Python" -> "Python3", "Vue" -> "Vue3", "HTTP" -> "HTTP2")
@@ -49,9 +79,6 @@ export function buildTermBoundaryRegex(rawTerm: string): RegExp | null {
     ? '(?<![.])'
     : '(?<![\\p{L}\\p{N}_+#.])';
 
-  // Right boundary: must not be followed by a letter, digit, underscore, +, #
-  // Also must not be followed by a dot that continues an identifier like ".js" or ".net"
-  // (e.g. "Node" should not match "Node.js" unless configured as a synonym, while "Java." at sentence end MUST match).
   const rightBoundary = '(?![\\p{L}\\p{N}_+#]|\\.[\\p{L}\\p{N}])';
 
   return new RegExp(`${leftBoundary}${pattern}${rightBoundary}`, 'iu');
@@ -61,43 +88,121 @@ const RUSSIAN_STOP_WORDS = new Set([
   'и', 'в', 'на', 'с', 'по', 'для', 'к', 'о', 'об', 'от', 'до', 'из', 'за', 'при', 'без', 'или',
 ]);
 
-// Ordered longest-first so derivational/verb/noun endings collapse consistently
-// (e.g., "управление"/"управлял" -> "управл", "командой"/"команды" -> "команд", "оптимизация"/"оптимизировал" -> "оптимиз").
-const RUSSIAN_SUFFIXES = [
-  'ирование', 'ирования', 'ированию', 'ированием', 'ировании',
-  'ировать', 'ировал', 'ировала', 'ировали', 'ирую', 'ирует', 'ируем', 'ируют',
-  'ование', 'ования', 'ованию', 'ованием', 'овании',
-  'евание', 'евания', 'евать', 'евал', 'евала', 'евали',
-  'ация', 'ации', 'ацию', 'ацией', 'яция', 'яции', 'яцию', 'яцией',
-  'ение', 'ения', 'ению', 'ением', 'ении', 'ений', 'ениях', 'ениями',
-  'ание', 'ания', 'анию', 'анием', 'ании', 'аний',
-  'ость', 'ости', 'остью', 'остей',
-  'ывать', 'ивать', 'ывал', 'ивал', 'ывала', 'ивала', 'ывали', 'ивали', 'ывает', 'ивает', 'ываю', 'иваю',
-  'аться', 'яться', 'иться', 'ется', 'ются', 'ится', 'ятся', 'ался', 'ялся', 'ился',
-  'ами', 'ями', 'ами', 'ого', 'его', 'ому', 'ему', 'ыми', 'ими', 'ую', 'юю',
-  'ять', 'ать', 'ить', 'еть', 'оть', 'уть',
-  'яет', 'ает', 'ует', 'юет', 'яют', 'ают', 'уют',
-  'ял', 'яла', 'яли', 'ал', 'ала', 'али', 'ил', 'ила', 'или', 'ел', 'ела', 'ели',
-  'ах', 'ях', 'ом', 'ем', 'ой', 'ей', 'ов', 'ев', 'ых', 'их', 'ый', 'ий', 'ая', 'яя', 'ое', 'ее', 'ые', 'ие',
-  'ка', 'ки', 'ку', 'ке', 'кой', 'ок', 'ек',
-  'ю', 'у', 'а', 'я', 'ы', 'и', 'е', 'о', 'ь',
-];
-
 function isCyrillicWord(word: string): boolean {
   return /^[а-я]+$/.test(word);
 }
 
+// Inflectional-only endings (case / number / gender), preserving derivational suffixes
+// so "администрирование" <-> "администрирования" is 'present', while
+// "администрирование" <-> "администрировал" or "проектирование" <-> "проекте" is 'similar'.
+const INFLECTION_VERB_GUARD =
+  /(?:ировать|овать|евать|ывать|ивать|аться|яться|иться|еться|ться|ировал|ировала|ировали|овал|овала|овали|евал|евала|евали|ывал|ывала|ывали|ивал|ивала|ивали|ает|яет|ует|юет|ают|яют|уют|ют|ирую|ирует|ируем|ируют|ать|ять|ить|еть|уть|оть|ал|ала|али|ял|яла|яли|ил|ила|или|ел|ела|ели|ул|ула|ули)$/;
+
+const ADJECTIVE_CASE_ENDINGS = [
+  'ыми', 'ими', 'ого', 'его', 'ому', 'ему', 'ых', 'их', 'ым', 'им',
+  'ую', 'юю', 'ая', 'яя', 'ое', 'ее', 'ые', 'ие', 'ый', 'ий',
+];
+
+const NOUN_CASE_ENDINGS = [
+  'ами', 'ями', 'ах', 'ях', 'ам', 'ям', 'ов', 'ев', 'ей', 'ом', 'ем', 'ой', 'ою', 'ею',
+  'а', 'я', 'у', 'ю', 'ы', 'и', 'е', 'о', 'ь',
+];
+
 /**
- * Lightweight deterministic Russian stemmer for word-form comparison inside resume matching.
+ * Strips ONLY Russian case/number/gender inflection while preserving derivational suffixes.
+ * Used to recognize "Есть" (same word in a different case or number).
+ */
+export function getRussianInflectionBase(word: string): string {
+  const norm = normalizeText(word);
+  if (!isCyrillicWord(norm) || norm.length < 4) return norm;
+
+  // Verbal / abstract -ие nouns (администрирование, проектирование, управление, тестирование, знание)
+  const ieMatch = norm.match(/^([а-я]{2,}(?:ирован|ован|еван|ен|ан))и(?:е|я|ю|ем|и|й|ям|ями|ях)$/);
+  if (ieMatch && ieMatch[1].length >= 4) {
+    return `${ieMatch[1]}и`;
+  }
+
+  // Abstract -ция nouns (оптимизация, интеграция, документация, автоматизация)
+  const ciaMatch = norm.match(/^([а-я]{3,}ц)и(?:я|и|ю|ей|ею|й|ям|ями|ях)$/);
+  if (ciaMatch) {
+    return `${ciaMatch[1]}и`;
+  }
+
+  // Abstract -ость/-есть nouns (производительность, отказоустойчивость)
+  const ostMatch = norm.match(/^([а-я]{3,}[ое]ст)(?:ь|и|ью|ей|ям|ями|ях)$/);
+  if (ostMatch) {
+    return ostMatch[1];
+  }
+
+  // Do not inflect-fold finite/past/infinitive verb forms into nouns
+  if (INFLECTION_VERB_GUARD.test(norm)) {
+    return norm;
+  }
+
+  // Adjectives & participles (высоконагруженный / высоконагруженных, микросервисной / микросервисная)
+  for (const suffix of ADJECTIVE_CASE_ENDINGS) {
+    if (norm.endsWith(suffix) && norm.length - suffix.length >= 4) {
+      return norm.slice(0, norm.length - suffix.length);
+    }
+  }
+
+  // Regular noun declension (команда / командой / командам, проект / проекте / проектов, база / базы / баз)
+  for (const suffix of NOUN_CASE_ENDINGS) {
+    if (norm.endsWith(suffix) && norm.length - suffix.length >= 3) {
+      return norm.slice(0, norm.length - suffix.length);
+    }
+  }
+
+  return norm;
+}
+
+// Ordered longest-first for derivational root extraction ("Похоже, проверь")
+const RUSSIAN_ROOT_SUFFIXES = [
+  'ирование', 'ирования', 'ированию', 'ированием', 'ировании', 'ирований',
+  'ировать', 'ировал', 'ировала', 'ировали', 'ирую', 'ирует', 'ируем', 'ируют',
+  'ование', 'ования', 'ованию', 'ованием', 'овании', 'ований',
+  'евание', 'евания', 'евать', 'евал', 'евала', 'евали',
+  'атор', 'атора', 'атору', 'атором', 'аторе', 'аторы', 'аторов', 'аторами',
+  'ация', 'ации', 'ацию', 'ацией', 'аций', 'ациям', 'ациями', 'ациях',
+  'яция', 'яции', 'яцию', 'яцией', 'яций',
+  'ение', 'ения', 'ению', 'ением', 'ении', 'ений', 'ениям', 'ениями', 'ениях',
+  'ание', 'ания', 'анию', 'анием', 'ании', 'аний', 'аниям', 'аниями', 'аниях',
+  'ость', 'ости', 'остью', 'остей',
+  'есть', 'ести', 'естью',
+  'ывать', 'ивать', 'ывал', 'ивал', 'ывала', 'ивала', 'ывали', 'ивали', 'ывает', 'ивает', 'ываю', 'иваю',
+  'аться', 'яться', 'иться', 'еться', 'ется', 'ются', 'ится', 'ятся', 'ался', 'ялся', 'ился',
+  'чик', 'чика', 'чику', 'чиком', 'чики', 'чиков',
+  'щик', 'щика', 'щику', 'щиком', 'щики', 'щиков',
+  'тель', 'теля', 'телю', 'телем', 'тели', 'телей',
+  'инг', 'инга', 'ингу', 'ингом', 'инге',
+  'ский', 'ская', 'ское', 'ские', 'ских', 'ским', 'скими', 'ской',
+  'ный', 'ная', 'ное', 'ные', 'ных', 'ным', 'ными', 'ной', 'ного', 'ному',
+  'ами', 'ями', 'ого', 'его', 'ому', 'ему', 'ыми', 'ими', 'ую', 'юю',
+  'ять', 'ать', 'ить', 'еть', 'оть', 'уть',
+  'яет', 'ает', 'ует', 'юет', 'яют', 'ают', 'уют',
+  'ял', 'яла', 'яли', 'ал', 'ала', 'али', 'ил', 'ила', 'или', 'ел', 'ела', 'ели', 'ул', 'ула', 'ули',
+  'ах', 'ях', 'ам', 'ям', 'ом', 'ем', 'ой', 'ей', 'ов', 'ев', 'ых', 'их', 'ым', 'им',
+  'ый', 'ий', 'ая', 'яя', 'ое', 'ее', 'ые', 'ие',
+  'ка', 'ки', 'ку', 'ке', 'кой', 'ок', 'ек',
+  'ю', 'у', 'а', 'я', 'ы', 'и', 'е', 'о', 'ь',
+];
+
+/**
+ * Extracts a lightweight shared lexical root for Russian words so related derivations
+ * (e.g. "администрирование" vs "администрировал", "проектирование" vs "проекте")
+ * can be surfaced as "Похоже, проверь".
  */
 export function stemRussianWord(word: string): string {
   const norm = normalizeText(word);
-  if (!isCyrillicWord(norm) || norm.length < 5) return norm;
+  if (!isCyrillicWord(norm) || norm.length < 4) return norm;
 
-  // Handle common Russian verb/noun stem vowel alternation (e.g. "разрабатывал" vs "разработка")
-  let base = norm.replace(/рабат(?=ыв|ал|ае|аю)/, 'работ');
+  // Common Russian stem vowel alternations (e.g. "разрабатывал" vs "разработка", "настраивал" vs "настройка")
+  let base = norm
+    .replace(/рабат(?=ыв|ал|ае|аю)/, 'работ')
+    .replace(/страив/, 'стро')
+    .replace(/стройк/, 'стро');
 
-  for (const suffix of RUSSIAN_SUFFIXES) {
+  for (const suffix of RUSSIAN_ROOT_SUFFIXES) {
     if (base.endsWith(suffix) && base.length - suffix.length >= 4) {
       base = base.slice(0, base.length - suffix.length);
       break;
@@ -108,7 +213,8 @@ export function stemRussianWord(word: string): string {
 
 interface TokenSpan {
   raw: string;
-  stem: string;
+  inflection: string;
+  root: string;
   isCyrillic: boolean;
   index: number;
   length: number;
@@ -124,7 +230,8 @@ function tokenizeClauseWords(text: string): TokenSpan[] {
     const isCyr = isCyrillicWord(raw);
     tokens.push({
       raw,
-      stem: isCyr ? stemRussianWord(raw) : raw,
+      inflection: isCyr ? getRussianInflectionBase(raw) : raw,
+      root: isCyr ? stemRussianWord(raw) : raw,
       isCyrillic: isCyr,
       index: m.index,
       length: m[0].length,
@@ -133,9 +240,27 @@ function tokenizeClauseWords(text: string): TokenSpan[] {
   return tokens;
 }
 
-function matchRussianWordForms(
+function matchStrictLatinToken(termRaw: string, resumeRaw: string): boolean {
+  if (termRaw === resumeRaw) return true;
+  // Allow attached version digits ("python" -> "python3" / "python3.11")
+  if (/^[a-z][a-z0-9._-]*[a-z]$/.test(termRaw) && termRaw.length >= 2) {
+    const re = new RegExp(`^${escapeRegExp(termRaw)}\\d+(?:\\.\\d+)*$`, 'i');
+    if (re.test(resumeRaw)) return true;
+  }
+  // Allow dot-prefixed tech (".net" -> "asp.net")
+  if (termRaw.startsWith('.')) {
+    const re = new RegExp(`(^|[^.])${escapeRegExp(termRaw)}$`, 'i');
+    if (re.test(resumeRaw)) return true;
+  }
+  return false;
+}
+
+type ClauseMatchTier = 'none' | 'present' | 'similar';
+
+function matchRussianTokens(
   normalizedTerm: string,
   normalizedResume: string,
+  mode: 'inflection' | 'root',
 ): { matched: boolean; index: number; length: number } {
   const termTokens = tokenizeClauseWords(normalizedTerm).filter(
     (t) => !(t.isCyrillic && RUSSIAN_STOP_WORDS.has(t.raw)),
@@ -143,12 +268,14 @@ function matchRussianWordForms(
   if (termTokens.length === 0) return { matched: false, index: -1, length: 0 };
 
   const cyrTokens = termTokens.filter((t) => t.isCyrillic);
+  // Latin / technology-only terms MUST NEVER use Russian inflection/root matching
   if (cyrTokens.length === 0) return { matched: false, index: -1, length: 0 };
-  // For single-word Russian terms require >= 5 chars so short words like "тест" never over-match
-  if (termTokens.length === 1 && termTokens[0].raw.length < 5) {
+
+  // Avoid over-matching very short single Cyrillic tokens
+  if (termTokens.length === 1 && termTokens[0].raw.length < 4) {
     return { matched: false, index: -1, length: 0 };
   }
-  if (!cyrTokens.some((t) => t.raw.length >= 5)) {
+  if (mode === 'root' && termTokens.length === 1 && termTokens[0].raw.length < 5) {
     return { matched: false, index: -1, length: 0 };
   }
 
@@ -160,13 +287,18 @@ function matchRussianWordForms(
   const tokenMatches = (termTok: TokenSpan, resTok: TokenSpan): boolean => {
     if (termTok.isCyrillic && resTok.isCyrillic) {
       if (termTok.raw === resTok.raw) return true;
-      if (termTok.raw.length >= 5 && resTok.raw.length >= 5) {
-        return termTok.stem === resTok.stem && termTok.stem.length >= 4;
+      if (termTok.inflection === resTok.inflection && termTok.inflection.length >= 3) {
+        return true;
+      }
+      if (mode === 'root') {
+        return termTok.root === resTok.root && termTok.root.length >= 4;
       }
       return false;
     }
-    // Non-Cyrillic tokens inside mixed Russian+tech phrases must still match strictly
-    return termTok.raw === resTok.raw;
+    if (!termTok.isCyrillic && !resTok.isCyrillic) {
+      return matchStrictLatinToken(termTok.raw, resTok.raw);
+    }
+    return false;
   };
 
   for (let i = 0; i < resumeTokens.length; i += 1) {
@@ -178,7 +310,6 @@ function matchRussianWordForms(
       let foundNext = -1;
       const maxLookahead = Math.min(resumeTokens.length - 1, lastIdx + 3);
       for (let j = lastIdx + 1; j <= maxLookahead; j += 1) {
-        // Do not cross sentence boundaries (., !, ?, ;, newline)
         const between = normalizedResume.slice(
           resumeTokens[lastIdx].index + resumeTokens[lastIdx].length,
           resumeTokens[j].index,
@@ -207,29 +338,68 @@ function matchRussianWordForms(
 }
 
 export interface ResumeMatchResult {
+  /** True ONLY when status === 'present' ("Есть"). 'similar' ("Похоже, проверь") has matched === false. */
   matched: boolean;
+  status: ResumeMatchStatus;
   matchedForm?: string;
+  matchedText?: string;
   snippet?: string;
 }
 
+function buildSnippet(displayText: string, index: number, length: number): { matchedText: string; snippet: string } {
+  const matchedText = displayText.slice(index, index + length).trim();
+  let start = Math.max(0, index - 38);
+  let end = Math.min(displayText.length, index + length + 38);
+
+  // Expand cleanly to word boundaries for readable resume phrases
+  while (start > 0 && !/\s/.test(displayText[start - 1])) {
+    start -= 1;
+  }
+  while (end < displayText.length && !/\s/.test(displayText[end])) {
+    end += 1;
+  }
+
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < displayText.length ? '…' : '';
+  return {
+    matchedText,
+    snippet: `${prefix}${displayText.slice(start, end).trim()}${suffix}`,
+  };
+}
+
 /**
- * Checks whether a single literal term (without synonym expansion) appears in resumeText
- * using strict token boundaries, with Cyrillic word-form matching fallback.
+ * Checks a single literal term (without synonym expansion) against a prepared normalized resume.
+ * Returns tier 'present' (exact, tech version, or Russian case/number inflection),
+ * 'similar' (shared Russian root, different word), or 'none'.
  */
-export function matchSingleTermInText(term: string, normalizedResume: string): { matched: boolean; index: number; length: number } {
+export function matchSingleTermInText(
+  term: string,
+  normalizedResume: string,
+): { matched: boolean; tier: ClauseMatchTier; index: number; length: number } {
   if (!normalizedResume || !term.trim()) {
-    return { matched: false, index: -1, length: 0 };
+    return { matched: false, tier: 'none', index: -1, length: 0 };
   }
   const regex = buildTermBoundaryRegex(term);
   if (!regex) {
-    return { matched: false, index: -1, length: 0 };
+    return { matched: false, tier: 'none', index: -1, length: 0 };
   }
   const m = regex.exec(normalizedResume);
   if (m) {
-    return { matched: true, index: m.index, length: m[0].length };
+    return { matched: true, tier: 'present', index: m.index, length: m[0].length };
   }
 
-  return matchRussianWordForms(normalizeText(term), normalizedResume);
+  const normTerm = normalizeText(term);
+  const inflected = matchRussianTokens(normTerm, normalizedResume, 'inflection');
+  if (inflected.matched) {
+    return { matched: true, tier: 'present', index: inflected.index, length: inflected.length };
+  }
+
+  const rooted = matchRussianTokens(normTerm, normalizedResume, 'root');
+  if (rooted.matched) {
+    return { matched: false, tier: 'similar', index: rooted.index, length: rooted.length };
+  }
+
+  return { matched: false, tier: 'none', index: -1, length: 0 };
 }
 
 /**
@@ -259,33 +429,52 @@ export function expandTermWithSynonyms(term: string, synonymGroups: SynonymGroup
 
 /**
  * Matches a term (plus its configured synonym aliases) against a resume text
- * without false substring matches.
+ * with three statuses:
+ * - 'present' ("Есть"): exact match, Russian case/number form, synonym, or tech version (Python -> Python3, .NET -> ASP.NET)
+ * - 'similar' ("Похоже, проверь"): shared Russian root, different word (e.g. "администрирование" vs "администрировал")
+ * - 'absent' ("Нет"): everything else
+ * Emails and URLs are ignored before matching; Latin/tech tokens are compared strictly.
  */
 export function matchTermInResume(
   term: string,
   resumeText: string,
   synonymGroups: SynonymGroup[] = [],
 ): ResumeMatchResult {
-  const normalizedResume = normalizeText(resumeText);
-  if (!normalizedResume) {
-    return { matched: false };
+  const { display, normalized } = prepareResumeForSearch(resumeText);
+  if (!normalized) {
+    return { matched: false, status: 'absent' };
   }
 
   const candidates = expandTermWithSynonyms(term, synonymGroups);
+  let bestSimilar: ResumeMatchResult | null = null;
+
   for (const candidate of candidates) {
-    const res = matchSingleTermInText(candidate, normalizedResume);
-    if (res.matched) {
-      const start = Math.max(0, res.index - 28);
-      const end = Math.min(normalizedResume.length, res.index + res.length + 28);
-      const prefix = start > 0 ? '…' : '';
-      const suffix = end < normalizedResume.length ? '…' : '';
+    const res = matchSingleTermInText(candidate, normalized);
+    if (res.tier === 'present') {
+      const { matchedText, snippet } = buildSnippet(display, res.index, res.length);
       return {
         matched: true,
+        status: 'present',
         matchedForm: candidate,
-        snippet: `${prefix}${normalizedResume.slice(start, end)}${suffix}`,
+        matchedText,
+        snippet,
+      };
+    }
+    if (res.tier === 'similar' && !bestSimilar) {
+      const { matchedText, snippet } = buildSnippet(display, res.index, res.length);
+      bestSimilar = {
+        matched: false,
+        status: 'similar',
+        matchedForm: candidate,
+        matchedText,
+        snippet,
       };
     }
   }
 
-  return { matched: false };
+  if (bestSimilar) {
+    return bestSimilar;
+  }
+
+  return { matched: false, status: 'absent' };
 }

@@ -165,3 +165,82 @@ test('Item 1: splitAtomicTerms preserves leading digits/dots (1С, .NET, 44-ФЗ
   assert.deepEqual(splitAtomicTerms('CI/CD / Docker'), ['CI/CD', 'Docker']);
 });
 
+test('24/7 must NOT be split by slash in splitAtomicTerms', () => {
+  assert.deepEqual(splitAtomicTerms('24/7'), ['24/7']);
+  assert.deepEqual(splitAtomicTerms('Поддержка 24/7'), ['Поддержка 24/7']);
+  assert.deepEqual(splitAtomicTerms('Дежурства 24/7, мониторинг'), ['Дежурства 24/7', 'мониторинг']);
+  assert.deepEqual(splitAtomicTerms('24/7 / on-call'), ['24/7', 'on-call']);
+  assert.deepEqual(splitAtomicTerms('Поддержка 24/7/365'), ['Поддержка 24/7/365']);
+});
+
+test('3-status resume analytics, manual overrides, and separate Excel reporting for similar matches', () => {
+  const vacancies: Vacancy[] = [
+    {
+      id: 'v1',
+      title: 'DevOps-инженер',
+      company: 'Тест',
+      area: 'Москва',
+      experience: '3-6 лет',
+      description: 'Linux, Администрирование, Kubernetes',
+      keySkills: ['Linux', 'Администрирование', 'Kubernetes'],
+      source: 'manual',
+      collectedAt: '2026-01-01T00:00:00Z',
+      analysisStatus: 'done',
+      extractedKeywords: [
+        { term: 'Linux', group: 'technologies', level: 'required' },
+        { term: 'Администрирование', group: 'tasks', level: 'required' },
+        { term: 'Kubernetes', group: 'technologies', level: 'required' },
+      ],
+    },
+  ];
+
+  const resume = 'Работал с Linux и администрировал серверы в проде.';
+  const baseAnalytics = computeAnalytics(vacancies, resume, [], []);
+
+  const linuxKw = baseAnalytics.textKeywords.find((k) => k.term === 'Linux');
+  const adminKw = baseAnalytics.textKeywords.find((k) => k.term === 'Администрирование');
+  const k8sKw = baseAnalytics.textKeywords.find((k) => k.term === 'Kubernetes');
+
+  assert.equal(linuxKw?.resumeStatus, 'present');
+  assert.equal(linuxKw?.inResume, true);
+  // "Похоже, проверь" must NOT be counted as "Есть" (inResume === false)
+  assert.equal(adminKw?.resumeStatus, 'similar');
+  assert.equal(adminKw?.inResume, false);
+  assert.equal(adminKw?.resumeSnippet?.includes('администрировал'), true);
+  assert.equal(k8sKw?.resumeStatus, 'absent');
+  assert.equal(k8sKw?.inResume, false);
+
+  // Excel must label "Похоже, проверь" separately and report its count/percentage separately from "Есть"
+  const bytes = buildExcelWorkbookBytes({
+    analytics: baseAnalytics,
+    vacancies,
+    stopWords: [],
+    synonymGroups: [],
+    lastCollectionNotice: null,
+    lastAnalysisNotice: null,
+  });
+  const wb = XLSX.read(bytes, { type: 'array' });
+  const twoColRows = XLSX.utils.sheet_to_json<Array<string | number>>(wb.Sheets['Два столбца'], { header: 1 });
+  const adminRow = twoColRows.find((r) => r[0] === 'Администрирование');
+  assert.ok(adminRow);
+  assert.equal(adminRow[6], 'Похоже, проверь');
+
+  const reportRows = XLSX.utils.sheet_to_json<Array<string | number>>(wb.Sheets['Отчёт и полнота'], { header: 1 });
+  const presentRow = reportRows.find((r) => r[0] === 'Резюме — слова из описаний: Есть (шт.)');
+  const similarRow = reportRows.find((r) => r[0] === 'Резюме — слова из описаний: Похоже, проверь (шт.)');
+  const absentRow = reportRows.find((r) => r[0] === 'Резюме — слова из описаний: Нет (шт.)');
+  assert.equal(presentRow?.[1], 1);
+  assert.equal(similarRow?.[1], 1);
+  assert.equal(absentRow?.[1], 1);
+
+  // Manual override: clicking "Засчитать" promotes similar -> present; clicking "Нет" sets absent
+  const confirmed = computeAnalytics(vacancies, resume, [], [], { администрирование: 'present' });
+  assert.equal(confirmed.textKeywords.find((k) => k.term === 'Администрирование')?.resumeStatus, 'present');
+  assert.equal(confirmed.textKeywords.find((k) => k.term === 'Администрирование')?.inResume, true);
+
+  const rejected = computeAnalytics(vacancies, resume, [], [], { администрирование: 'absent' });
+  assert.equal(rejected.textKeywords.find((k) => k.term === 'Администрирование')?.resumeStatus, 'absent');
+  assert.equal(rejected.textKeywords.find((k) => k.term === 'Администрирование')?.inResume, false);
+});
+
+

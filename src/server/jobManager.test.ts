@@ -164,3 +164,215 @@ test('Item 8 & Item 10: runAnalysis stops immediately on first User location is 
   assert.equal(ws.vacancies[1].analysisStatus, 'pending');
   assert.equal(ws.vacancies[2].analysisStatus, 'pending');
 });
+
+test('replaceExisting does NOT delete old vacancies on failure and replaces only after at least one new vacancy is fetched', async () => {
+  // Scenario A: search hits error / 0 vacancies -> replaceVacancies must NEVER be called
+  let storedVacancies: Vacancy[] = [makeVacancy('old-1'), makeVacancy('old-2')];
+  let replaceCalls = 0;
+
+  await runCollection(
+    { mode: 'search', query: 'Python', areas: ['1'], limit: 5, replaceExisting: true },
+    5,
+    0,
+    new AbortController().signal,
+    {
+      fetchSearchPage: async () => ({
+        ok: false,
+        status: 502,
+        finalUrl: 'https://hh.ru/search/vacancy',
+        body: '',
+        error: 'HTTP 502',
+      }),
+      fetchVacancyDetail: async () => ({ similarIds: [], error: 'unused' }),
+      fetchSimilarIds: async () => ({ ids: [] }),
+      replaceVacancies: (items) => {
+        replaceCalls += 1;
+        storedVacancies = [...items];
+      },
+      upsertVacancies: (items) => {
+        storedVacancies.push(...items);
+      },
+      recordNotice: () => {},
+      sleep: async () => true,
+    },
+  );
+
+  assert.equal(replaceCalls, 0, 'Old vacancies must NOT be replaced when 0 new vacancies were fetched');
+  assert.deepEqual(storedVacancies.map((v) => v.id), ['old-1', 'old-2']);
+
+  // Scenario B: 2 new vacancies fetched -> replaceVacancies called once on 1st vacancy, upsertVacancies on 2nd
+  const pageHtml = `
+    <div data-qa="vacancy-serp__vacancy"><a data-qa="serp-item__title" href="/vacancy/10000001">One</a></div>
+    <div data-qa="vacancy-serp__vacancy"><a data-qa="serp-item__title" href="/vacancy/10000002">Two</a></div>
+  `;
+  let upsertCalls = 0;
+
+  await runCollection(
+    { mode: 'search', query: 'Python', areas: ['1'], limit: 2, replaceExisting: true },
+    2,
+    0,
+    new AbortController().signal,
+    {
+      fetchSearchPage: async () => ({
+        ok: true,
+        status: 200,
+        finalUrl: 'https://hh.ru/search/vacancy?page=0',
+        body: pageHtml,
+      }),
+      fetchVacancyDetail: async (hhId) => ({
+        vacancy: makeVacancy(`hh-${hhId}`),
+        similarIds: [],
+      }),
+      fetchSimilarIds: async () => ({ ids: [] }),
+      replaceVacancies: (items) => {
+        replaceCalls += 1;
+        storedVacancies = [...items];
+      },
+      upsertVacancies: (items) => {
+        upsertCalls += 1;
+        storedVacancies.push(...items);
+      },
+      recordNotice: () => {},
+      sleep: async () => true,
+    },
+  );
+
+  assert.equal(replaceCalls, 1);
+  assert.equal(upsertCalls, 1);
+  assert.deepEqual(storedVacancies.map((v) => v.id), ['hh-10000001', 'hh-10000002']);
+});
+
+test('runCollection loads already-found vacancies on ordinary search-page network error and reports incomplete collection', async () => {
+  let searchCalls = 0;
+  const fetchedIds: string[] = [];
+  const savedVacancies: Vacancy[] = [];
+  const notices: Array<{ status: string; reason?: string; message: string }> = [];
+
+  const page1Html = `
+    <div data-qa="vacancy-serp__vacancy"><a data-qa="serp-item__title" href="/vacancy/30000001">One</a></div>
+    <div data-qa="vacancy-serp__vacancy"><a data-qa="serp-item__title" href="/vacancy/30000002">Two</a></div>
+  `;
+
+  const result = await runCollection(
+    { mode: 'search', query: 'Python', areas: ['1'], limit: 25 },
+    25,
+    0,
+    new AbortController().signal,
+    {
+      fetchSearchPage: async () => {
+        searchCalls += 1;
+        if (searchCalls === 1) {
+          return { ok: true, status: 200, finalUrl: 'https://hh.ru/search/vacancy?page=0', body: page1Html };
+        }
+        return {
+          ok: false,
+          status: 502,
+          finalUrl: 'https://hh.ru/search/vacancy?page=1',
+          body: '',
+          error: 'HTTP 502 Bad Gateway',
+        };
+      },
+      fetchVacancyDetail: async (hhId) => {
+        fetchedIds.push(hhId);
+        return { vacancy: makeVacancy(`hh-${hhId}`), similarIds: [] };
+      },
+      fetchSimilarIds: async () => ({ ids: [] }),
+      replaceVacancies: () => {},
+      upsertVacancies: (items) => savedVacancies.push(...items),
+      recordNotice: (n) => notices.push({ status: n.status, reason: n.reason, message: n.message }),
+      sleep: async () => true,
+    },
+  );
+
+  assert.equal(searchCalls, 2);
+  assert.deepEqual(fetchedIds, ['30000001', '30000002']);
+  assert.equal(savedVacancies.length, 2);
+  assert.equal(result.collectedPrimary, 2);
+  assert.equal(result.stopReason, 'network_error');
+  assert.equal(notices[0]?.status, 'partial');
+  assert.equal(notices[0]?.reason, 'network_error');
+  assert.equal(notices[0]?.message.toLowerCase().includes('неполный'), true);
+});
+
+test('runAnalysis persists the successful half of a split batch even when the second half fails', async () => {
+  const ws: WorkspaceState = {
+    vacancies: [makeVacancy('v1'), makeVacancy('v2'), makeVacancy('v3'), makeVacancy('v4')],
+    resumeText: '',
+    stopWords: [...DEFAULT_STOP_WORDS],
+    synonymGroups: [],
+    lastCollectionNotice: null,
+    lastAnalysisNotice: null,
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  const cachedHashes: string[] = [];
+
+  const result = await runAnalysis(
+    ['v1', 'v2', 'v3', 'v4'],
+    { batchSize: 4, delayMs: 1000, model: 'gemini-4-hydrogen' },
+    new AbortController().signal,
+    {
+      loadWs: () => ws,
+      saveWs: (next) => next,
+      getCached: () => null,
+      setCached: (hash) => cachedHashes.push(hash),
+      isConfigured: () => true,
+      runBatch: async (sub) => {
+        if (sub.length === 4) {
+          throw new SyntaxError('Unexpected end of JSON input');
+        }
+        if (sub.some((v) => v.id === 'v3')) {
+          throw new Error(
+            JSON.stringify({
+              error: {
+                code: 429,
+                status: 'RESOURCE_EXHAUSTED',
+                message: 'Quota exceeded for GenerateRequestsPerDayPerProjectPerModel-FreeTier',
+              },
+            }),
+          );
+        }
+        const map = new Map();
+        for (const v of sub) {
+          map.set(v.id, [{ term: 'Python', group: 'technologies', level: 'required' }]);
+        }
+        return { resultsByVacancyId: map, totalTokens: 180 };
+      },
+      recordOutcome: () => ({
+        usageDateUtc: '2026-01-01',
+        models: {
+          'gemini-4-hydrogen': {
+            model: 'gemini-4-hydrogen',
+            requestsToday: 2,
+            tokensToday: 180,
+            requestsLastMinute: 2,
+            dailyLimit: 20,
+            remainingEstimate: 18,
+            lastStatus: 'ok',
+          },
+          'gemini-3.5-flash-lite': {
+            model: 'gemini-3.5-flash-lite',
+            requestsToday: 0,
+            tokensToday: 0,
+            requestsLastMinute: 0,
+            dailyLimit: 20,
+            remainingEstimate: 20,
+            lastStatus: 'unknown',
+          },
+        },
+      }),
+      recordNotice: () => {},
+      sleep: async () => true,
+    },
+  );
+
+  assert.equal(result.completed, 2);
+  assert.equal(result.failed, 2);
+  assert.equal(result.stopReason, 'ai_quota');
+  assert.equal(cachedHashes.length, 2);
+  assert.equal(ws.vacancies.find((v) => v.id === 'v1')?.analysisStatus, 'done');
+  assert.equal(ws.vacancies.find((v) => v.id === 'v2')?.analysisStatus, 'done');
+  assert.equal(ws.vacancies.find((v) => v.id === 'v3')?.analysisStatus, 'failed');
+  assert.equal(ws.vacancies.find((v) => v.id === 'v4')?.analysisStatus, 'failed');
+});
+

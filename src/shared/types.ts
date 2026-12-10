@@ -66,11 +66,16 @@ export interface RunNotice {
   timestamp: string;
 }
 
+export type ResumeMatchStatus = 'present' | 'similar' | 'absent';
+
+export type ResumeMatchOverride = 'present' | 'absent';
+
 export interface WorkspaceState {
   vacancies: Vacancy[];
   resumeText: string;
   stopWords: string[];
   synonymGroups: SynonymGroup[];
+  resumeMatchOverrides?: Record<string, ResumeMatchOverride>;
   lastCollectionNotice: RunNotice | null;
   lastAnalysisNotice: RunNotice | null;
   corruptionWarning?: {
@@ -107,7 +112,12 @@ export interface AggregatedKeyword {
   vacancyIds: string[];
   aliasesMatched: string[];
   inResume: boolean;
+  resumeStatus: ResumeMatchStatus;
+  autoResumeStatus: ResumeMatchStatus;
   matchedByAlias?: string;
+  resumeSnippet?: string;
+  resumeMatchedText?: string;
+  resumeOverride?: ResumeMatchOverride;
 }
 
 export interface AggregatedTag {
@@ -118,7 +128,12 @@ export interface AggregatedTag {
   vacancyIds: string[];
   aliasesMatched: string[];
   inResume: boolean;
+  resumeStatus: ResumeMatchStatus;
+  autoResumeStatus: ResumeMatchStatus;
   matchedByAlias?: string;
+  resumeSnippet?: string;
+  resumeMatchedText?: string;
+  resumeOverride?: ResumeMatchOverride;
 }
 
 export interface TitleStatRow {

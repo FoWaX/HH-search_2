@@ -62,26 +62,66 @@ test('Cyrillic phrases normalize ё/е and respect word boundaries', () => {
   assert.equal(matchTermInResume('тест', resume).matched, false);
 });
 
-test('Item 12: matches Python in Python3, .NET in ASP.NET, and Russian word forms without false Java/JavaScript matches', () => {
-  assert.equal(matchTermInResume('Python', 'Бэкенд-разработка на Python3 и FastAPI.').matched, true);
-  assert.equal(matchTermInResume('Python', 'Скрипты на Python3.11 для ETL.').matched, true);
-  assert.equal(matchTermInResume('.NET', 'Коммерческий опыт с ASP.NET Core и EF Core.').matched, true);
-  assert.equal(matchTermInResume('.NET', 'Настройка сети my.network и DNS.').matched, false);
+test('Item 12: matches Python in Python3, .NET in ASP.NET, and Russian case/number forms without false Java/JavaScript matches', () => {
+  assert.equal(matchTermInResume('Python', 'Бэкенд-разработка на Python3 и FastAPI.').status, 'present');
+  assert.equal(matchTermInResume('Python', 'Скрипты на Python3.11 для ETL.').status, 'present');
+  assert.equal(matchTermInResume('.NET', 'Коммерческий опыт с ASP.NET Core и EF Core.').status, 'present');
+  assert.equal(matchTermInResume('.NET', 'Настройка сети my.network и DNS.').status, 'absent');
 
+  // Same Russian word in different case/number -> present ("Есть")
   assert.equal(
-    matchTermInResume('управление командой', 'Управлял командой из 6 инженеров, проводил 1-on-1.').matched,
-    true,
+    matchTermInResume('управление командой', 'Опыт управления командами из 6 инженеров.').status,
+    'present',
   );
   assert.equal(
-    matchTermInResume('оптимизация производительности', 'Оптимизировал производительность PostgreSQL на 40%.').matched,
-    true,
-  );
-  assert.equal(
-    matchTermInResume('разработка интерфейсов', 'Разрабатывал интерфейсы для личного кабинета.').matched,
-    true,
+    matchTermInResume('оптимизация производительности', 'Задачи по оптимизации производительности PostgreSQL.').status,
+    'present',
   );
 
   // Strict non-regression: Java must still NOT match JavaScript
-  assert.equal(matchTermInResume('Java', 'Опыт разработки на JavaScript и Python3.').matched, false);
+  assert.equal(matchTermInResume('Java', 'Опыт разработки на JavaScript и Python3.').status, 'absent');
 });
+
+test('3-status resume matching: present vs similar (shared Russian root) vs absent, strict Latin, and ignores emails/URLs', () => {
+  // 1. "Есть" (present): exact, case/number, synonym, tech version
+  assert.equal(matchTermInResume('администрирование', 'Опыт администрирования Linux-серверов.').status, 'present');
+  assert.equal(matchTermInResume('проектирование', 'Занимался проектированием баз данных.').status, 'present');
+
+  // 2. "Похоже, проверь" (similar): shared Russian root, different word — matched MUST be false, snippet MUST be present
+  const adminSimilar = matchTermInResume('администрирование', 'На прошлом месте администрировал серверы Linux и настраивал бэкапы.');
+  assert.equal(adminSimilar.status, 'similar');
+  assert.equal(adminSimilar.matched, false);
+  assert.equal(adminSimilar.matchedText, 'администрировал');
+  assert.equal(adminSimilar.snippet?.includes('администрировал'), true);
+
+  const projectSimilar = matchTermInResume('проектирование', 'Участвовал в крупном проекте по миграции данных.');
+  assert.equal(projectSimilar.status, 'similar');
+  assert.equal(projectSimilar.matched, false);
+  assert.equal(projectSimilar.matchedText, 'проекте');
+  assert.equal(projectSimilar.snippet?.includes('проекте'), true);
+
+  const manageSimilar = matchTermInResume('управление командой', 'Управлял командой из 6 инженеров, проводил 1-on-1.');
+  assert.equal(manageSimilar.status, 'similar');
+  assert.equal(manageSimilar.matched, false);
+
+  // 3. Strict Latin/tech: NEVER "similar" for shared Latin prefix/root
+  assert.equal(matchTermInResume('Java', 'Опыт коммерческой разработки на JavaScript.').status, 'absent');
+  assert.equal(matchTermInResume('React', 'Использую Reactive Extensions в проекте.').status, 'absent');
+  assert.equal(matchTermInResume('Admin', 'System Administrator in enterprise IT.').status, 'absent');
+
+  // 4. Ignore emails and URLs completely (while still preserving ASP.NET / Node.js)
+  const contactOnlyResume =
+    'Контакты: java.dev@python.ru, https://github.com/docker-pro/kubernetes-app, www.react-master.org/cv, github.com/golang/redis, my-postgres.ru. Стек: ASP.NET и Node.js.';
+  assert.equal(matchTermInResume('Java', contactOnlyResume).status, 'absent');
+  assert.equal(matchTermInResume('Python', contactOnlyResume).status, 'absent');
+  assert.equal(matchTermInResume('Docker', contactOnlyResume).status, 'absent');
+  assert.equal(matchTermInResume('Kubernetes', contactOnlyResume).status, 'absent');
+  assert.equal(matchTermInResume('React', contactOnlyResume).status, 'absent');
+  assert.equal(matchTermInResume('Redis', contactOnlyResume).status, 'absent');
+  assert.equal(matchTermInResume('Postgres', contactOnlyResume).status, 'absent');
+  // Real tech names with dots must still match!
+  assert.equal(matchTermInResume('.NET', contactOnlyResume).status, 'present');
+  assert.equal(matchTermInResume('Node.js', contactOnlyResume).status, 'present');
+});
+
 

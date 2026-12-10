@@ -10,6 +10,7 @@ import type {
   HhAreaNode,
   HhSuggestion,
   ManualVacancyPayload,
+  ResumeMatchOverride,
   SynonymGroup,
   WorkspaceState,
 } from '../shared/types';
@@ -123,6 +124,7 @@ export async function saveWorkspaceSettings(payload: {
   resumeText?: string;
   stopWords?: string[];
   synonymGroups?: SynonymGroup[];
+  resumeMatchOverrides?: Record<string, ResumeMatchOverride>;
 }): Promise<{ ok: boolean; workspace: WorkspaceState }> {
   const res = await fetch('/api/workspace/settings', {
     method: 'PUT',

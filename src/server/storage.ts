@@ -8,6 +8,7 @@ import type {
   GeminiModelUsageState,
   GeminiQuotaScope,
   GeminiUsageSnapshot,
+  ResumeMatchOverride,
   WorkspaceState,
 } from '../shared/types';
 import { appendActivityLog } from './activityLogger';
@@ -72,12 +73,26 @@ function writeJsonAtomic(filePath: string, data: unknown, allowedBaseDir = DATA_
   fs.renameSync(tmpPath, resolved);
 }
 
+function sanitizeResumeOverrides(raw: unknown): Record<string, ResumeMatchOverride> {
+  const out: Record<string, ResumeMatchOverride> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim();
+    if (!key || key.length > 200) continue;
+    if (v === 'present' || v === 'absent') {
+      out[key] = v;
+    }
+  }
+  return out;
+}
+
 export function createEmptyWorkspace(): WorkspaceState {
   return {
     vacancies: [],
     resumeText: '',
     stopWords: [...DEFAULT_STOP_WORDS],
     synonymGroups: DEFAULT_SYNONYM_GROUPS.map((g) => ({ ...g, aliases: [...g.aliases] })),
+    resumeMatchOverrides: {},
     lastCollectionNotice: null,
     lastAnalysisNotice: null,
     corruptionWarning: null,
@@ -129,6 +144,7 @@ export function loadWorkspace(workspaceFilePath = WORKSPACE_FILE): WorkspaceStat
       synonymGroups: Array.isArray(obj.synonymGroups)
         ? obj.synonymGroups
         : DEFAULT_SYNONYM_GROUPS.map((g) => ({ ...g, aliases: [...g.aliases] })),
+      resumeMatchOverrides: sanitizeResumeOverrides(obj.resumeMatchOverrides),
       lastCollectionNotice: obj.lastCollectionNotice ?? null,
       lastAnalysisNotice: obj.lastAnalysisNotice ?? null,
       corruptionWarning:

@@ -9,6 +9,7 @@ import type {
   AnalyzeRequestPayload,
   CollectRequestPayload,
   ManualVacancyPayload,
+  ResumeMatchOverride,
   SynonymGroup,
   Vacancy,
 } from './src/shared/types';
@@ -311,6 +312,7 @@ async function startServer() {
       resumeText?: unknown;
       stopWords?: unknown;
       synonymGroups?: unknown;
+      resumeMatchOverrides?: unknown;
     };
 
     const ws = loadWorkspace();
@@ -346,18 +348,30 @@ async function startServer() {
       }
       ws.synonymGroups = cleaned;
     }
+    if (body.resumeMatchOverrides && typeof body.resumeMatchOverrides === 'object' && !Array.isArray(body.resumeMatchOverrides)) {
+      const cleanedOverrides: Record<string, ResumeMatchOverride> = {};
+      for (const [rawKey, rawVal] of Object.entries(body.resumeMatchOverrides as Record<string, unknown>)) {
+        const k = rawKey.trim();
+        if (!k || k.length > 200) continue;
+        if (rawVal === 'present' || rawVal === 'absent') {
+          cleanedOverrides[k] = rawVal;
+        }
+      }
+      ws.resumeMatchOverrides = cleanedOverrides;
+    }
 
     const saved = saveWorkspace(ws);
     appendActivityLog({
       category: 'workspace',
       level: 'info',
       action: 'workspace.settings.save',
-      message: 'Обновлены настройки рабочей области (резюме / стоп-слова / синонимы).',
+      message: 'Обновлены настройки рабочей области (резюме / стоп-слова / синонимы / отметки совпадений).',
       details: {
         updatedResume: typeof body.resumeText === 'string',
         resumeChars: saved.resumeText.length,
         stopWordsCount: saved.stopWords.length,
         synonymGroupsCount: saved.synonymGroups.length,
+        resumeMatchOverridesCount: Object.keys(saved.resumeMatchOverrides ?? {}).length,
       },
     });
     res.json({ ok: true, workspace: saved });

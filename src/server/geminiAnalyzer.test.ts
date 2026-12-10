@@ -246,3 +246,54 @@ test('Item 8: classifyGeminiError detects User location is not supported and mar
   assert.equal(classified.message.includes('User location is not supported'), true);
 });
 
+test('executeBatchWithSplitRecovery saves results of the successful half even if the other half fails', async () => {
+  const vacancies = [
+    makeVacancy('v1', 'Описание 1'),
+    makeVacancy('v2', 'Описание 2'),
+    makeVacancy('v3', 'Описание 3'),
+    makeVacancy('v4', 'Описание 4'),
+  ];
+
+  // Case A: batch of 4 truncates -> splits into [v1,v2] (succeeds) and [v3,v4] (fails with 503)
+  const partialLeftOk = await executeBatchWithSplitRecovery({
+    batch: vacancies,
+    runBatch: async (sub) => {
+      if (sub.length === 4) {
+        throw new TruncatedJsonResponseError('Unexpected end of JSON input');
+      }
+      if (sub.some((v) => v.id === 'v3')) {
+        throw new Error('{"error":{"code":503,"status":"UNAVAILABLE","message":"High demand"}}');
+      }
+      const map = new Map();
+      for (const v of sub) {
+        map.set(v.id, [{ term: 'Python', group: 'technologies', level: 'required' }]);
+      }
+      return { resultsByVacancyId: map, totalTokens: 250 };
+    },
+  });
+
+  assert.equal(partialLeftOk.splitCount, 1);
+  assert.equal(partialLeftOk.totalTokens, 250);
+  assert.deepEqual(Array.from(partialLeftOk.resultsByVacancyId.keys()).sort(), ['v1', 'v2']);
+  assert.deepEqual(Array.from(partialLeftOk.failedVacancyErrors.keys()).sort(), ['v3', 'v4']);
+  assert.ok(partialLeftOk.lastError);
+
+  // Case B: batch of 2 truncates -> splits into [v1] (still truncates) and [v2] (succeeds)
+  const partialRightOk = await executeBatchWithSplitRecovery({
+    batch: vacancies.slice(0, 2),
+    runBatch: async (sub) => {
+      if (sub.length === 2 || sub[0].id === 'v1') {
+        throw new TruncatedJsonResponseError('Unexpected end of JSON input');
+      }
+      const map = new Map();
+      map.set('v2', [{ term: 'Docker', group: 'technologies', level: 'required' }]);
+      return { resultsByVacancyId: map, totalTokens: 120 };
+    },
+  });
+
+  assert.deepEqual(Array.from(partialRightOk.resultsByVacancyId.keys()), ['v2']);
+  assert.deepEqual(Array.from(partialRightOk.failedVacancyErrors.keys()), ['v1']);
+  assert.equal(partialRightOk.totalTokens, 120);
+});
+
+

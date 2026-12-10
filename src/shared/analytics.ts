@@ -6,6 +6,8 @@ import type {
   ExtractedKeyword,
   GradeStatRow,
   KeywordGroup,
+  ResumeMatchOverride,
+  ResumeMatchStatus,
   SynonymGroup,
   TitlePatternRow,
   TitleStatRow,
@@ -28,6 +30,8 @@ const ATOMIC_SLASH_TERMS = new Set([
   'c/c++',
   'i/o',
   'r&d',
+  '24/7',
+  '24/7/365',
 ]);
 
 const ATOMIC_SLASH_TERMS_LIST = Array.from(ATOMIC_SLASH_TERMS).sort((a, b) => b.length - a.length);
@@ -363,7 +367,9 @@ export function computeAnalytics(
   resumeText: string,
   stopWords: string[],
   synonymGroups: SynonymGroup[],
+  resumeMatchOverrides: Record<string, ResumeMatchOverride> = {},
 ): AnalyticsSummary {
+  const hasResume = resumeText.trim().length > 0;
   const totalVacancies = vacancies.length;
   const analyzedVacancies = vacancies.filter((v) => v.analysisStatus === 'done').length;
   const pendingVacancies = vacancies.filter((v) => v.analysisStatus === 'pending').length;
@@ -465,6 +471,8 @@ export function computeAnalytics(
       });
 
       const match = matchTermInResume(term, resumeText, synonymGroups);
+      const override = hasResume ? resumeMatchOverrides[key] : undefined;
+      const effectiveStatus: ResumeMatchStatus = override ?? match.status;
       return {
         key,
         term,
@@ -476,8 +484,13 @@ export function computeAnalytics(
         vacancyShare: Math.round((acc.allVacancies.size / denomKeywords) * 1000) / 10,
         vacancyIds: Array.from(acc.allVacancies),
         aliasesMatched: Array.from(acc.aliases).filter((a) => normalizeText(a) !== normalizeText(term)),
-        inResume: match.matched,
+        inResume: effectiveStatus === 'present',
+        resumeStatus: effectiveStatus,
+        autoResumeStatus: match.status,
         matchedByAlias: match.matchedForm,
+        resumeSnippet: match.snippet,
+        resumeMatchedText: match.matchedText,
+        resumeOverride: override,
       };
     })
     .sort(
@@ -543,6 +556,8 @@ export function computeAnalytics(
     .map(([key, acc]) => {
       const tag = acc.canonicalHint ?? pickDisplayLabel(acc.displayCounts, key);
       const match = matchTermInResume(tag, resumeText, synonymGroups);
+      const override = hasResume ? resumeMatchOverrides[key] : undefined;
+      const effectiveStatus: ResumeMatchStatus = override ?? match.status;
       return {
         key,
         tag,
@@ -550,8 +565,13 @@ export function computeAnalytics(
         vacancyShare: Math.round((acc.vacancies.size / denomTags) * 1000) / 10,
         vacancyIds: Array.from(acc.vacancies),
         aliasesMatched: Array.from(acc.aliases).filter((a) => normalizeText(a) !== normalizeText(tag)),
-        inResume: match.matched,
+        inResume: effectiveStatus === 'present',
+        resumeStatus: effectiveStatus,
+        autoResumeStatus: match.status,
         matchedByAlias: match.matchedForm,
+        resumeSnippet: match.snippet,
+        resumeMatchedText: match.matchedText,
+        resumeOverride: override,
       };
     })
     .sort((a, b) => b.vacancyCount - a.vacancyCount || a.tag.localeCompare(b.tag, 'ru'));

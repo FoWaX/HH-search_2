@@ -53,6 +53,7 @@ import type {
   CollectRequestPayload,
   GeminiUsageSnapshot,
   ManualVacancyPayload,
+  ResumeMatchOverride,
   SynonymGroup,
   WorkspaceState,
 } from './shared/types';
@@ -73,6 +74,7 @@ const INITIAL_WORKSPACE: WorkspaceState = {
   resumeText: '',
   stopWords: [...DEFAULT_STOP_WORDS],
   synonymGroups: DEFAULT_SYNONYM_GROUPS.map((g) => ({ ...g, aliases: [...g.aliases] })),
+  resumeMatchOverrides: {},
   lastCollectionNotice: null,
   lastAnalysisNotice: null,
   updatedAt: '',
@@ -144,8 +146,15 @@ export default function App() {
         workspace.resumeText,
         workspace.stopWords,
         workspace.synonymGroups,
+        workspace.resumeMatchOverrides ?? {},
       ),
-    [workspace.vacancies, workspace.resumeText, workspace.stopWords, workspace.synonymGroups],
+    [
+      workspace.vacancies,
+      workspace.resumeText,
+      workspace.stopWords,
+      workspace.synonymGroups,
+      workspace.resumeMatchOverrides,
+    ],
   );
 
   const stalePromptVacancyIds = useMemo(
@@ -290,6 +299,29 @@ export default function App() {
 
   async function handleSaveSynonyms(synonymGroups: SynonymGroup[]) {
     const res = await saveWorkspaceSettings({ synonymGroups });
+    setWorkspace(res.workspace);
+  }
+
+  async function handleSetResumeMatchOverride(
+    termKey: string,
+    decision: ResumeMatchOverride | null,
+  ) {
+    const next: Record<string, ResumeMatchOverride> = {
+      ...(workspace.resumeMatchOverrides ?? {}),
+    };
+    if (decision === null) {
+      delete next[termKey];
+    } else {
+      next[termKey] = decision;
+    }
+    logClientAction(
+      'ui.resume.override',
+      decision === null
+        ? `Сброшена ручная отметка совпадения для «${termKey}».`
+        : `Выбрано «${decision === 'present' ? 'Засчитать' : 'Нет'}» для «${termKey}».`,
+      { category: 'workspace', details: { termKey, decision } },
+    );
+    const res = await saveWorkspaceSettings({ resumeMatchOverrides: next });
     setWorkspace(res.workspace);
   }
 
@@ -622,6 +654,7 @@ export default function App() {
                   resumeText={workspace.resumeText}
                   analytics={analytics}
                   onSaveResume={handleSaveResume}
+                  onSetMatchOverride={handleSetResumeMatchOverride}
                 />
               )}
 
