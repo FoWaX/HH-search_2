@@ -1,4 +1,5 @@
-import { matchTermInResume, normalizeText } from './matcher';
+import { extractConversationalAtsKeywords } from './atsKeywords';
+import { isPhrasePresentInResume, matchTermInResume, normalizeText } from './matcher';
 import type {
   AggregatedKeyword,
   AggregatedTag,
@@ -7,6 +8,7 @@ import type {
   GradeStatRow,
   KeywordGroup,
   ResumeMatchOverride,
+  ResumeMatchOverrideEntry,
   ResumeMatchStatus,
   SynonymGroup,
   TitlePatternRow,
@@ -356,9 +358,18 @@ export function computeTitleStatistics(vacancies: Vacancy[]): TitleStatistics {
   };
 }
 
+function resolveActiveOverride(
+  entry: ResumeMatchOverrideEntry | undefined,
+  resumeText: string,
+): ResumeMatchOverride | undefined {
+  if (!entry || !resumeText.trim()) return undefined;
+  if (!entry.phrase || !entry.phrase.trim()) return undefined;
+  return isPhrasePresentInResume(entry.phrase, resumeText) ? entry.decision : undefined;
+}
+
 /**
  * Aggregates two-column analytics:
- * 1) Extracted keywords/phrases from vacancy descriptions (AI analysis)
+ * 1) Extracted keywords/phrases from vacancy descriptions (AI analysis + conversational ATS complement)
  * 2) hh.ru key skill tags
  * Applies stop-words, synonym merging with per-vacancy deduplication, and token-boundary resume matching.
  */
@@ -367,7 +378,7 @@ export function computeAnalytics(
   resumeText: string,
   stopWords: string[],
   synonymGroups: SynonymGroup[],
-  resumeMatchOverrides: Record<string, ResumeMatchOverride> = {},
+  resumeMatchOverrides: Record<string, ResumeMatchOverrideEntry> = {},
 ): AnalyticsSummary {
   const hasResume = resumeText.trim().length > 0;
   const totalVacancies = vacancies.length;
@@ -427,6 +438,26 @@ export function computeAnalytics(
       }
     }
 
+    // Complement with everyday/conversational ATS keywords found in description without overriding AI terms
+    for (const atsItem of extractConversationalAtsKeywords(vacancy.description)) {
+      const resolved = resolveSynonym(atsItem.term, synonymGroups);
+      if (!resolved.key || stopSet.has(resolved.key) || stopSet.has(normalizeText(atsItem.term))) {
+        continue;
+      }
+      if (!perVacancy.has(resolved.key)) {
+        const isCanonical =
+          normalizeText(resolved.display) !== normalizeText(atsItem.term) ||
+          synonymGroups.some((g) => normalizeText(g.canonical) === resolved.key);
+        perVacancy.set(resolved.key, {
+          display: resolved.display,
+          rawTerms: new Set([atsItem.term]),
+          group: atsItem.group,
+          level: atsItem.level,
+          isCanonical,
+        });
+      }
+    }
+
     for (const [key, item] of perVacancy.entries()) {
       let acc = kwMap.get(key);
       if (!acc) {
@@ -471,7 +502,7 @@ export function computeAnalytics(
       });
 
       const match = matchTermInResume(term, resumeText, synonymGroups);
-      const override = hasResume ? resumeMatchOverrides[key] : undefined;
+      const override = hasResume ? resolveActiveOverride(resumeMatchOverrides[key], resumeText) : undefined;
       const effectiveStatus: ResumeMatchStatus = override ?? match.status;
       return {
         key,
@@ -556,7 +587,7 @@ export function computeAnalytics(
     .map(([key, acc]) => {
       const tag = acc.canonicalHint ?? pickDisplayLabel(acc.displayCounts, key);
       const match = matchTermInResume(tag, resumeText, synonymGroups);
-      const override = hasResume ? resumeMatchOverrides[key] : undefined;
+      const override = hasResume ? resolveActiveOverride(resumeMatchOverrides[key], resumeText) : undefined;
       const effectiveStatus: ResumeMatchStatus = override ?? match.status;
       return {
         key,

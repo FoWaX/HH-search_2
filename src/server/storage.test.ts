@@ -4,10 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  createEmptyWorkspace,
   getCurrentPacificDateString,
   getGeminiUsageSnapshot,
   loadWorkspace,
   recordGeminiCallOutcome,
+  saveWorkspace,
 } from './storage';
 
 test('Item 9: loadWorkspace backs up corrupted workspace.json and reports backup filename in corruptionWarning', () => {
@@ -78,3 +80,55 @@ test('Item 10: Gemini daily counter resets at midnight Pacific Time and counts f
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test('saveWorkspace and loadWorkspace persist phrase-bound resumeMatchOverrides and prune stale ones when resume changes', () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vr-override-ws-'));
+  try {
+    const wsPath = path.join(tempDir, 'workspace.json');
+    const ws = createEmptyWorkspace();
+    ws.resumeText = 'Администрировал серверы Linux в проде и участвовал в проекте миграции.';
+    ws.resumeMatchOverrides = {
+      администрирование: {
+        decision: 'present',
+        phrase: 'Администрировал серверы Linux в проде',
+      },
+      проектирование: {
+        decision: 'absent',
+        phrase: 'участвовал в проекте миграции',
+      },
+    };
+
+    const saved = saveWorkspace(ws, wsPath);
+    assert.deepEqual(saved.resumeMatchOverrides, {
+      администрирование: {
+        decision: 'present',
+        phrase: 'Администрировал серверы Linux в проде',
+      },
+      проектирование: {
+        decision: 'absent',
+        phrase: 'участвовал в проекте миграции',
+      },
+    });
+
+    // Reload keeps both while phrases exist in resumeText
+    const loaded1 = loadWorkspace(wsPath);
+    assert.equal(Object.keys(loaded1.resumeMatchOverrides ?? {}).length, 2);
+
+    // Updating resumeText to remove the first phrase prunes ONLY that stale override
+    loaded1.resumeText = 'Участвовал в проекте миграции на Python и Docker.';
+    const saved2 = saveWorkspace(loaded1, wsPath);
+    assert.deepEqual(saved2.resumeMatchOverrides, {
+      проектирование: {
+        decision: 'absent',
+        phrase: 'участвовал в проекте миграции',
+      },
+    });
+
+    const loaded2 = loadWorkspace(wsPath);
+    assert.equal(loaded2.resumeMatchOverrides?.['администрирование'], undefined);
+    assert.equal(loaded2.resumeMatchOverrides?.['проектирование']?.decision, 'absent');
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+

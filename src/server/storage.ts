@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_STOP_WORDS, DEFAULT_SYNONYM_GROUPS } from '../shared/constants';
+import { cleanResumePhrase, isPhrasePresentInResume } from '../shared/matcher';
 import type {
   AllowedGeminiModel,
   ExtractedKeyword,
@@ -8,7 +9,7 @@ import type {
   GeminiModelUsageState,
   GeminiQuotaScope,
   GeminiUsageSnapshot,
-  ResumeMatchOverride,
+  ResumeMatchOverrideEntry,
   WorkspaceState,
 } from '../shared/types';
 import { appendActivityLog } from './activityLogger';
@@ -73,15 +74,25 @@ function writeJsonAtomic(filePath: string, data: unknown, allowedBaseDir = DATA_
   fs.renameSync(tmpPath, resolved);
 }
 
-function sanitizeResumeOverrides(raw: unknown): Record<string, ResumeMatchOverride> {
-  const out: Record<string, ResumeMatchOverride> = {};
+export function sanitizeResumeOverrides(
+  raw: unknown,
+  resumeText?: string,
+): Record<string, ResumeMatchOverrideEntry> {
+  const out: Record<string, ResumeMatchOverrideEntry> = {};
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
     const key = k.trim();
     if (!key || key.length > 200) continue;
-    if (v === 'present' || v === 'absent') {
-      out[key] = v;
+    if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+    const rec = v as Record<string, unknown>;
+    if (rec.decision !== 'present' && rec.decision !== 'absent') continue;
+    if (typeof rec.phrase !== 'string') continue;
+    const phrase = cleanResumePhrase(rec.phrase).slice(0, 500);
+    if (!phrase) continue;
+    if (typeof resumeText === 'string' && !isPhrasePresentInResume(phrase, resumeText)) {
+      continue;
     }
+    out[key] = { decision: rec.decision, phrase };
   }
   return out;
 }
@@ -137,14 +148,15 @@ export function loadWorkspace(workspaceFilePath = WORKSPACE_FILE): WorkspaceStat
       throw new Error('workspace.json не является JSON-объектом');
     }
     const obj = parsed as Partial<WorkspaceState>;
+    const resumeText = typeof obj.resumeText === 'string' ? obj.resumeText : '';
     return {
       vacancies: Array.isArray(obj.vacancies) ? obj.vacancies : [],
-      resumeText: typeof obj.resumeText === 'string' ? obj.resumeText : '',
+      resumeText,
       stopWords: Array.isArray(obj.stopWords) ? obj.stopWords : [...DEFAULT_STOP_WORDS],
       synonymGroups: Array.isArray(obj.synonymGroups)
         ? obj.synonymGroups
         : DEFAULT_SYNONYM_GROUPS.map((g) => ({ ...g, aliases: [...g.aliases] })),
-      resumeMatchOverrides: sanitizeResumeOverrides(obj.resumeMatchOverrides),
+      resumeMatchOverrides: sanitizeResumeOverrides(obj.resumeMatchOverrides, resumeText),
       lastCollectionNotice: obj.lastCollectionNotice ?? null,
       lastAnalysisNotice: obj.lastAnalysisNotice ?? null,
       corruptionWarning:
@@ -195,6 +207,7 @@ export function saveWorkspace(state: WorkspaceState, workspaceFilePath = WORKSPA
   const resolvedFile = path.resolve(workspaceFilePath);
   const next: WorkspaceState = {
     ...state,
+    resumeMatchOverrides: sanitizeResumeOverrides(state.resumeMatchOverrides, state.resumeText),
     updatedAt: new Date().toISOString(),
   };
   writeJsonAtomic(resolvedFile, next, path.dirname(resolvedFile));

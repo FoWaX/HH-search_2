@@ -9,7 +9,6 @@ import type {
   AnalyzeRequestPayload,
   CollectRequestPayload,
   ManualVacancyPayload,
-  ResumeMatchOverride,
   SynonymGroup,
   Vacancy,
 } from './src/shared/types';
@@ -39,6 +38,7 @@ import {
   loadWorkspace,
   recordGeminiCallOutcome,
   resetGeminiDailyUsage,
+  sanitizeResumeOverrides,
   saveWorkspace,
   updateGeminiModelLimits,
 } from './src/server/storage';
@@ -349,15 +349,10 @@ async function startServer() {
       ws.synonymGroups = cleaned;
     }
     if (body.resumeMatchOverrides && typeof body.resumeMatchOverrides === 'object' && !Array.isArray(body.resumeMatchOverrides)) {
-      const cleanedOverrides: Record<string, ResumeMatchOverride> = {};
-      for (const [rawKey, rawVal] of Object.entries(body.resumeMatchOverrides as Record<string, unknown>)) {
-        const k = rawKey.trim();
-        if (!k || k.length > 200) continue;
-        if (rawVal === 'present' || rawVal === 'absent') {
-          cleanedOverrides[k] = rawVal;
-        }
-      }
-      ws.resumeMatchOverrides = cleanedOverrides;
+      ws.resumeMatchOverrides = sanitizeResumeOverrides(body.resumeMatchOverrides, ws.resumeText);
+    } else if (typeof body.resumeText === 'string') {
+      // Drop any saved manual overrides whose matched phrase no longer exists in the updated resume
+      ws.resumeMatchOverrides = sanitizeResumeOverrides(ws.resumeMatchOverrides, ws.resumeText);
     }
 
     const saved = saveWorkspace(ws);

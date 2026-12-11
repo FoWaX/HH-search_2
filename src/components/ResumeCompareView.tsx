@@ -8,7 +8,7 @@ interface ResumeCompareViewProps {
   resumeText: string;
   analytics: AnalyticsSummary;
   onSaveResume: (text: string) => Promise<void>;
-  onSetMatchOverride: (termKey: string, decision: ResumeMatchOverride | null) => Promise<void>;
+  onSetMatchOverride: (termKey: string, decision: ResumeMatchOverride | null, phrase?: string) => Promise<void>;
 }
 
 function HighlightedSnippet({ snippet, matchedText }: { snippet?: string; matchedText?: string }) {
@@ -66,10 +66,14 @@ export function ResumeCompareView({
     }
   }
 
-  async function handleOverrideClick(termKey: string, decision: ResumeMatchOverride | null) {
+  async function handleOverrideClick(
+    termKey: string,
+    decision: ResumeMatchOverride | null,
+    phrase?: string,
+  ) {
     setSavingOverrideKey(termKey);
     try {
-      await onSetMatchOverride(termKey, decision);
+      await onSetMatchOverride(termKey, decision, phrase);
     } finally {
       setSavingOverrideKey(null);
     }
@@ -465,7 +469,7 @@ export function ResumeCompareView({
               </h3>
             </div>
             <p className="mt-0.5 text-xs text-amber-800/90">
-              Найден общий русский корень, но другое слово. В проценты «Есть» эти пункты не входят, пока вы не нажмёте «Засчитать». Выбор запоминается.
+              Найден общий русский корень, но другое слово. В проценты «Есть» эти пункты не входят, пока вы не нажмёте «Засчитать». Выбор запоминается вместе с фразой из резюме и автоматически сбрасывается, если эта фраза исчезнет из текста резюме.
             </p>
           </div>
 
@@ -505,7 +509,13 @@ export function ResumeCompareView({
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={() => void handleOverrideClick(item.termKey, 'present')}
+                            onClick={() =>
+                              void handleOverrideClick(
+                                item.termKey,
+                                'present',
+                                item.resumeSnippet || item.resumeMatchedText,
+                              )
+                            }
                             className="inline-flex items-center gap-1 rounded-md bg-emerald-700 px-2.5 py-1 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer"
                           >
                             <Check className="h-3 w-3" />
@@ -514,7 +524,13 @@ export function ResumeCompareView({
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={() => void handleOverrideClick(item.termKey, 'absent')}
+                            onClick={() =>
+                              void handleOverrideClick(
+                                item.termKey,
+                                'absent',
+                                item.resumeSnippet || item.resumeMatchedText,
+                              )
+                            }
                             className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
                           >
                             <X className="h-3 w-3" />

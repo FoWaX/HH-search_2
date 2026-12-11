@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as XLSX from 'xlsx';
 import { computeAnalytics, splitAtomicTerms } from './analytics';
+import { extractConversationalAtsKeywords } from './atsKeywords';
 import { buildExcelWorkbookBytes, buildRussianCsv, buildTwoColumnCsv } from './exportUtils';
+import { pruneStaleResumeOverrides } from './matcher';
 import type { SynonymGroup, Vacancy } from './types';
 
 test('splitAtomicTerms guarantees one term per cell while keeping CI/CD atomic', () => {
@@ -234,13 +236,139 @@ test('3-status resume analytics, manual overrides, and separate Excel reporting 
   assert.equal(absentRow?.[1], 1);
 
   // Manual override: clicking "Засчитать" promotes similar -> present; clicking "Нет" sets absent
-  const confirmed = computeAnalytics(vacancies, resume, [], [], { администрирование: 'present' });
+  const savedPhrase = adminKw?.resumeSnippet ?? '';
+  assert.ok(savedPhrase.includes('администрировал'));
+
+  const confirmed = computeAnalytics(vacancies, resume, [], [], {
+    администрирование: { decision: 'present', phrase: savedPhrase },
+  });
   assert.equal(confirmed.textKeywords.find((k) => k.term === 'Администрирование')?.resumeStatus, 'present');
   assert.equal(confirmed.textKeywords.find((k) => k.term === 'Администрирование')?.inResume, true);
 
-  const rejected = computeAnalytics(vacancies, resume, [], [], { администрирование: 'absent' });
+  const rejected = computeAnalytics(vacancies, resume, [], [], {
+    администрирование: { decision: 'absent', phrase: savedPhrase },
+  });
   assert.equal(rejected.textKeywords.find((k) => k.term === 'Администрирование')?.resumeStatus, 'absent');
   assert.equal(rejected.textKeywords.find((k) => k.term === 'Администрирование')?.inResume, false);
 });
+
+test('Manual resume match overrides are bound to the matched phrase and reset when resume text changes', () => {
+  const vacancies: Vacancy[] = [
+    {
+      id: 'v1',
+      title: 'Системный администратор',
+      company: 'Тест',
+      area: 'Москва',
+      experience: '3-6 лет',
+      description: 'Администрирование и проектирование систем.',
+      keySkills: ['Администрирование'],
+      source: 'manual',
+      collectedAt: '2026-01-01T00:00:00Z',
+      analysisStatus: 'done',
+      extractedKeywords: [
+        { term: 'Администрирование', group: 'tasks', level: 'required' },
+        { term: 'Проектирование', group: 'tasks', level: 'required' },
+      ],
+    },
+  ];
+
+  const resumeV1 = 'Опыт: администрировал серверы Linux и участвовал в проекте миграции.';
+  const firstRun = computeAnalytics(vacancies, resumeV1, [], []);
+  const adminFirst = firstRun.textKeywords.find((k) => k.term === 'Администрирование');
+  const projFirst = firstRun.textKeywords.find((k) => k.term === 'Проектирование');
+  assert.equal(adminFirst?.resumeStatus, 'similar');
+  assert.equal(projFirst?.resumeStatus, 'similar');
+
+  const overrides = {
+    администрирование: { decision: 'present' as const, phrase: adminFirst!.resumeSnippet! },
+    проектирование: { decision: 'absent' as const, phrase: projFirst!.resumeSnippet! },
+  };
+
+  // While phrases remain in resumeV1, both manual overrides apply
+  const applied = computeAnalytics(vacancies, resumeV1, [], [], overrides);
+  assert.equal(applied.textKeywords.find((k) => k.term === 'Администрирование')?.resumeStatus, 'present');
+  assert.equal(applied.textKeywords.find((k) => k.term === 'Администрирование')?.resumeOverride, 'present');
+  assert.equal(applied.textKeywords.find((k) => k.term === 'Проектирование')?.resumeStatus, 'absent');
+  assert.equal(applied.textKeywords.find((k) => k.term === 'Проектирование')?.resumeOverride, 'absent');
+
+  // Switch to a completely different resume where neither phrase exists -> both overrides MUST reset
+  const resumeV2 = 'Разрабатывал мобильные приложения на Swift и Kotlin.';
+  const afterFullChange = computeAnalytics(vacancies, resumeV2, [], [], overrides);
+  assert.equal(afterFullChange.textKeywords.find((k) => k.term === 'Администрирование')?.resumeStatus, 'absent');
+  assert.equal(afterFullChange.textKeywords.find((k) => k.term === 'Администрирование')?.resumeOverride, undefined);
+  assert.equal(afterFullChange.textKeywords.find((k) => k.term === 'Проектирование')?.resumeStatus, 'absent');
+  assert.equal(afterFullChange.textKeywords.find((k) => k.term === 'Проектирование')?.resumeOverride, undefined);
+  assert.deepEqual(pruneStaleResumeOverrides(overrides, resumeV2), {});
+
+  // Switch to a resume with a DIFFERENT phrase sharing the root -> old override resets back to 'similar' for re-check
+  const resumeV3 = 'Опыт: администрировал офисную сеть на Windows.';
+  const afterPartialChange = computeAnalytics(vacancies, resumeV3, [], [], overrides);
+  assert.equal(afterPartialChange.textKeywords.find((k) => k.term === 'Администрирование')?.resumeStatus, 'similar');
+  assert.equal(afterPartialChange.textKeywords.find((k) => k.term === 'Администрирование')?.resumeOverride, undefined);
+});
+
+test('extractConversationalAtsKeywords complements formal extraction with everyday IT/ATS keywords without false positives', () => {
+  const itDescription = [
+    'Обязанности:',
+    '— Поддержка сервисов в проде, разбор инцидентов и деплой релизов',
+    '— Настройка мониторинга, логов, бэкапов и контроль SLA и KPI',
+    '— Разгребание легаси и техдолга, сбор метрик и аналитики',
+    'Будет плюсом:',
+    '— Опыт с хайлоадом и быстрыми хотфиксами',
+  ].join('\n');
+
+  const extracted = extractConversationalAtsKeywords(itDescription);
+  const byTerm = new Map(extracted.map((k) => [k.term, k]));
+
+  for (const expected of ['прод', 'инциденты', 'деплой', 'релизы', 'мониторинг', 'логи', 'бэкапы', 'SLA', 'KPI', 'легаси', 'техдолг', 'метрики', 'аналитика']) {
+    assert.ok(byTerm.has(expected), `Expected ATS keyword "${expected}" to be extracted`);
+    assert.equal(byTerm.get(expected)?.level, 'required');
+  }
+  assert.equal(byTerm.get('хайлоад')?.level, 'plus');
+  assert.equal(byTerm.get('хотфиксы')?.level, 'plus');
+
+  // False-positive guard: "продукта"/"продажи" must NOT match "прод"; "логика"/"логистика" must NOT match "логи"; URLs/emails ignored
+  const noisyText = 'Развитие продукта и продажи, бизнес-логика и логистика. Пишите на metrics@company.ru или https://deploy.example.com/sla';
+  const noisyExtracted = extractConversationalAtsKeywords(noisyText).map((k) => k.term);
+  assert.equal(noisyExtracted.includes('прод'), false);
+  assert.equal(noisyExtracted.includes('логи'), false);
+  assert.equal(noisyExtracted.includes('метрики'), false);
+  assert.equal(noisyExtracted.includes('деплой'), false);
+  assert.equal(noisyExtracted.includes('SLA'), false);
+
+  // Screenshot-style keywords (marketing example) also work cleanly
+  const marketingDesc = 'Аналитика и метрики: ROI, KPI, LTV, проверка гипотез, ключевые показатели, соцсети и конкуренты.';
+  const mTerms = extractConversationalAtsKeywords(marketingDesc).map((k) => k.term);
+  for (const expected of ['аналитика', 'метрики', 'ROI', 'KPI', 'LTV', 'гипотезы', 'ключевые показатели', 'показатели', 'соцсети', 'конкуренты']) {
+    assert.ok(mTerms.includes(expected), `Expected "${expected}" in marketing ATS extraction`);
+  }
+
+  // computeAnalytics keeps existing Gemini keywords AND complements them with ATS keywords
+  const vacancy: Vacancy = {
+    id: 'v-ats',
+    title: 'Backend-разработчик',
+    company: 'Тех',
+    area: 'Москва',
+    experience: '3-6 лет',
+    description: itDescription,
+    keySkills: ['Go'],
+    source: 'manual',
+    collectedAt: '2026-01-01T00:00:00Z',
+    analysisStatus: 'done',
+    extractedKeywords: [
+      { term: 'Go', group: 'technologies', level: 'required' },
+      { term: 'PostgreSQL', group: 'technologies', level: 'required' },
+    ],
+  };
+  const summary = computeAnalytics([vacancy], '', [], []);
+  const terms = summary.textKeywords.map((k) => k.term);
+  assert.equal(terms.includes('Go'), true);
+  assert.equal(terms.includes('PostgreSQL'), true);
+  assert.equal(terms.includes('прод'), true);
+  assert.equal(terms.includes('деплой'), true);
+  assert.equal(terms.includes('инциденты'), true);
+  assert.equal(terms.includes('SLA'), true);
+});
+
 
 

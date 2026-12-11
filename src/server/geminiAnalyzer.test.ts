@@ -164,9 +164,9 @@ test('classifyGeminiError distinguishes per-minute free_tier_requests 429 from d
   assert.equal(overloadedErr.retryable, true);
 });
 
-test('Item 1 & Item 2: PROMPT_VERSION is bumped to v2 and descriptions up to 18000 chars are not truncated', () => {
+test('Item 1 & Item 2: PROMPT_VERSION is bumped to v3 and descriptions up to 18000 chars are not truncated', () => {
   assert.notEqual(PROMPT_VERSION, 'v1-ru-atomic-4groups');
-  assert.equal(PROMPT_VERSION, 'v2-ru-atomic-4groups');
+  assert.equal(PROMPT_VERSION, 'v3-ru-atomic-ats-4groups');
 
   const text10k = 'A'.repeat(10000);
   const prep10k = prepareDescriptionForPrompt(text10k);

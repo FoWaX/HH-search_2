@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { sanitizeExtractedKeywords } from '../shared/analytics';
+import { extractConversationalAtsKeywords } from '../shared/atsKeywords';
 import {
   CURRENT_PROMPT_VERSION,
   MAX_BATCH_CHARS,
@@ -669,7 +670,8 @@ export async function analyzeVacancyBatch(
 4. Каждому элементу назначь уровень "level":
    - "required": обязательное требование или основная задача.
    - "plus": указано как "будет плюсом", "желательно", "преимущество", "приветствуется".
-5. Верни JSON-массив, содержащий результат для каждого переданного vacancyId.`;
+5. ДОПОЛНЕНИЕ ДЛЯ ATS-ФИЛЬТРОВ И РЕЗЮМЕ (не убирай обычные термины из п.1–4, а дополни их): обязательно извлекай также короткие рабочие и разговорные ключевики (1–2 слова), метрики и живые формулировки, реально встречающиеся в тексте вакансии, по которым резюме проверяют HR и нейросети (например: "метрики", "аналитика", "гипотезы", "показатели", "инциденты", "релизы", "деплой", "мониторинг", "логи", "бэкапы", "прод", "легаси", "техдолг", "фичи", "багфиксинг", "дежурства", "соцсети", "KPI", "SLA", "ROI"). Если в описании есть составная фраза вроде "анализ конкурентов" или "мониторинг серверов", возвращай и саму фразу, и её опорное короткое слово ("конкуренты", "мониторинг"), если оно полезно как отдельный ключевик для резюме. Не выдумывай слова, которых нет в описании.
+6. Верни JSON-массив, содержащий результат для каждого переданного vacancyId.`;
 
   const response = await ai.models.generateContent({
     model,
@@ -735,10 +737,17 @@ export async function analyzeVacancyBatch(
     throw new TruncatedJsonResponseError('Ответ Gemini имеет некорректную структуру JSON (ожидался массив).');
   }
 
+  const descriptionById = new Map(vacancies.map((v) => [v.id, v.description]));
   const map = new Map<string, ExtractedKeyword[]>();
   for (const item of parsed as Array<{ vacancyId?: string; keywords?: ExtractedKeyword[] }>) {
     if (item && typeof item.vacancyId === 'string' && Array.isArray(item.keywords)) {
-      map.set(item.vacancyId, sanitizeExtractedKeywords(item.keywords));
+      const sanitizedAi = sanitizeExtractedKeywords(item.keywords);
+      const existingNorms = new Set(sanitizedAi.map((k) => normalizeText(k.term)));
+      const description = descriptionById.get(item.vacancyId) ?? '';
+      const atsExtras = extractConversationalAtsKeywords(description).filter(
+        (k) => !existingNorms.has(normalizeText(k.term)),
+      );
+      map.set(item.vacancyId, sanitizeExtractedKeywords([...sanitizedAi, ...atsExtras]));
     }
   }
 

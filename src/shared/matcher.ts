@@ -1,4 +1,4 @@
-import type { ResumeMatchStatus, SynonymGroup } from './types';
+import type { ResumeMatchOverrideEntry, ResumeMatchStatus, SynonymGroup } from './types';
 
 /**
  * Normalizes a string for case-insensitive and Cyrillic ё/е-agnostic matching,
@@ -478,3 +478,64 @@ export function matchTermInResume(
 
   return { matched: false, status: 'absent' };
 }
+
+/**
+ * Strips leading/trailing snippet ellipses and normalizes whitespace in a saved resume phrase.
+ */
+export function cleanResumePhrase(phrase: string): string {
+  return phrase
+    .replace(/^[….\s]+/, '')
+    .replace(/[…\s]+$/, '')
+    .replace(/[\u00A0\t\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Checks whether a previously matched resume phrase still exists in the current resume text
+ * (case-insensitive, ё/е-agnostic, whitespace-normalized, ignoring emails and URLs).
+ */
+export function isPhrasePresentInResume(phrase: string, resumeText: string): boolean {
+  const cleanedPhrase = cleanResumePhrase(phrase);
+  if (!cleanedPhrase || !resumeText.trim()) {
+    return false;
+  }
+  const normalizedPhrase = prepareResumeForSearch(cleanedPhrase).normalized;
+  if (!normalizedPhrase) {
+    return false;
+  }
+  const normalizedResume = prepareResumeForSearch(resumeText).normalized;
+  if (!normalizedResume) {
+    return false;
+  }
+  return normalizedResume.includes(normalizedPhrase);
+}
+
+/**
+ * Keeps only manual overrides whose saved resume phrase is still present in the current resume text.
+ */
+export function pruneStaleResumeOverrides(
+  overrides: Record<string, ResumeMatchOverrideEntry> | undefined,
+  resumeText: string,
+): Record<string, ResumeMatchOverrideEntry> {
+  const result: Record<string, ResumeMatchOverrideEntry> = {};
+  if (!overrides || !resumeText.trim()) {
+    return result;
+  }
+  for (const [key, entry] of Object.entries(overrides)) {
+    const cleanKey = key.trim();
+    if (!cleanKey || !entry || (entry.decision !== 'present' && entry.decision !== 'absent')) {
+      continue;
+    }
+    const cleanedPhrase = cleanResumePhrase(entry.phrase || '');
+    if (!cleanedPhrase) continue;
+    if (isPhrasePresentInResume(cleanedPhrase, resumeText)) {
+      result[cleanKey] = {
+        decision: entry.decision,
+        phrase: cleanedPhrase,
+      };
+    }
+  }
+  return result;
+}
+

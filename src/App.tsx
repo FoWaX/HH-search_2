@@ -45,7 +45,7 @@ import {
   MAX_DESCRIPTION_CHARS,
 } from './shared/constants';
 import { buildExcelWorkbookBytes } from './shared/exportUtils';
-import { normalizeText } from './shared/matcher';
+import { cleanResumePhrase, normalizeText } from './shared/matcher';
 import type {
   ActiveJobState,
   AllowedGeminiModel,
@@ -54,6 +54,7 @@ import type {
   GeminiUsageSnapshot,
   ManualVacancyPayload,
   ResumeMatchOverride,
+  ResumeMatchOverrideEntry,
   SynonymGroup,
   WorkspaceState,
 } from './shared/types';
@@ -305,21 +306,26 @@ export default function App() {
   async function handleSetResumeMatchOverride(
     termKey: string,
     decision: ResumeMatchOverride | null,
+    phrase?: string,
   ) {
-    const next: Record<string, ResumeMatchOverride> = {
+    const next: Record<string, ResumeMatchOverrideEntry> = {
       ...(workspace.resumeMatchOverrides ?? {}),
     };
-    if (decision === null) {
+    const cleanedPhrase = cleanResumePhrase(phrase ?? '');
+    if (decision === null || !cleanedPhrase) {
       delete next[termKey];
     } else {
-      next[termKey] = decision;
+      next[termKey] = {
+        decision,
+        phrase: cleanedPhrase,
+      };
     }
     logClientAction(
       'ui.resume.override',
       decision === null
         ? `Сброшена ручная отметка совпадения для «${termKey}».`
         : `Выбрано «${decision === 'present' ? 'Засчитать' : 'Нет'}» для «${termKey}».`,
-      { category: 'workspace', details: { termKey, decision } },
+      { category: 'workspace', details: { termKey, decision, phrase: cleanedPhrase || undefined } },
     );
     const res = await saveWorkspaceSettings({ resumeMatchOverrides: next });
     setWorkspace(res.workspace);

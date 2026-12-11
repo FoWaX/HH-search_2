@@ -70,12 +70,17 @@ export type ResumeMatchStatus = 'present' | 'similar' | 'absent';
 
 export type ResumeMatchOverride = 'present' | 'absent';
 
+export interface ResumeMatchOverrideEntry {
+  decision: ResumeMatchOverride;
+  phrase: string;
+}
+
 export interface WorkspaceState {
   vacancies: Vacancy[];
   resumeText: string;
   stopWords: string[];
   synonymGroups: SynonymGroup[];
-  resumeMatchOverrides?: Record<string, ResumeMatchOverride>;
+  resumeMatchOverrides?: Record<string, ResumeMatchOverrideEntry>;
   lastCollectionNotice: RunNotice | null;
   lastAnalysisNotice: RunNotice | null;
   corruptionWarning?: {
