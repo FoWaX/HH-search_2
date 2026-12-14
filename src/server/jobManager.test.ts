@@ -376,3 +376,212 @@ test('runAnalysis persists the successful half of a split batch even when the se
   assert.equal(ws.vacancies.find((v) => v.id === 'v4')?.analysisStatus, 'failed');
 });
 
+function makeEmptyUsageSnapshot() {
+  return {
+    usageDateUtc: '2026-01-01',
+    models: {
+      'gemini-4-hydrogen': {
+        model: 'gemini-4-hydrogen' as const,
+        requestsToday: 0,
+        tokensToday: 0,
+        requestsLastMinute: 0,
+        dailyLimit: 20,
+        remainingEstimate: 20,
+        lastStatus: 'unknown' as const,
+      },
+      'gemini-3.5-flash-lite': {
+        model: 'gemini-3.5-flash-lite' as const,
+        requestsToday: 0,
+        tokensToday: 0,
+        requestsLastMinute: 0,
+        dailyLimit: 20,
+        remainingEstimate: 20,
+        lastStatus: 'unknown' as const,
+      },
+    },
+  };
+}
+
+function make503Error() {
+  return new Error(
+    JSON.stringify({
+      error: {
+        code: 503,
+        message: 'This model is currently experiencing high demand. Spikes in demand are usually temporary.',
+        status: 'UNAVAILABLE',
+      },
+    }),
+  );
+}
+
+test('503 on first batch waits 30s between 3 attempts and stops run without attempting remaining batches', async () => {
+  const ws: WorkspaceState = {
+    vacancies: [
+      makeVacancy('v1'),
+      makeVacancy('v2'),
+      makeVacancy('v3'),
+      makeVacancy('v4'),
+      makeVacancy('v5'),
+      makeVacancy('v6'),
+    ],
+    resumeText: '',
+    stopWords: [...DEFAULT_STOP_WORDS],
+    synonymGroups: [],
+    lastCollectionNotice: null,
+    lastAnalysisNotice: null,
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  let apiCalls = 0;
+  const sleepDelays: number[] = [];
+  const notices: Array<{ status: string; reason?: string; message: string }> = [];
+
+  const result = await runAnalysis(
+    ['v1', 'v2', 'v3', 'v4', 'v5', 'v6'],
+    { batchSize: 2, delayMs: 4500, model: 'gemini-4-hydrogen' },
+    new AbortController().signal,
+    {
+      loadWs: () => ws,
+      saveWs: (next) => next,
+      getCached: () => null,
+      setCached: () => {},
+      isConfigured: () => true,
+      runBatch: async () => {
+        apiCalls += 1;
+        throw make503Error();
+      },
+      recordOutcome: () => makeEmptyUsageSnapshot(),
+      recordNotice: (n) => notices.push({ status: n.status, reason: n.reason, message: n.message }),
+      sleep: async (ms) => {
+        sleepDelays.push(ms);
+        return true;
+      },
+    },
+  );
+
+  assert.equal(apiCalls, 3, 'Must attempt batch 1 exactly 3 times and never send batches 2 or 3');
+  assert.deepEqual(sleepDelays, [30_000, 30_000], 'Must wait 30s before attempt 2 and 30s before attempt 3');
+  assert.equal(result.completed, 0);
+  assert.equal(result.failed, 2);
+  assert.equal(result.stopReason, 'ai_error');
+  assert.equal(ws.vacancies[0].analysisStatus, 'failed');
+  assert.equal(ws.vacancies[1].analysisStatus, 'failed');
+  assert.equal(ws.vacancies[2].analysisStatus, 'pending');
+  assert.equal(ws.vacancies[3].analysisStatus, 'pending');
+  assert.equal(ws.vacancies[4].analysisStatus, 'pending');
+  assert.equal(ws.vacancies[5].analysisStatus, 'pending');
+  assert.equal(notices[0]?.status, 'error');
+  assert.equal(notices[0]?.message.includes('503'), true);
+  assert.equal(notices[0]?.message.includes('30 сек'), true);
+});
+
+test('503 on second batch preserves first batch, waits 30s x 2 retries (3 attempts), and stops before third batch', async () => {
+  const ws: WorkspaceState = {
+    vacancies: [makeVacancy('v1'), makeVacancy('v2'), makeVacancy('v3')],
+    resumeText: '',
+    stopWords: [...DEFAULT_STOP_WORDS],
+    synonymGroups: [],
+    lastCollectionNotice: null,
+    lastAnalysisNotice: null,
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  let apiCalls = 0;
+  const sleepDelays: number[] = [];
+
+  const result = await runAnalysis(
+    ['v1', 'v2', 'v3'],
+    { batchSize: 1, delayMs: 4500, model: 'gemini-4-hydrogen' },
+    new AbortController().signal,
+    {
+      loadWs: () => ws,
+      saveWs: (next) => next,
+      getCached: () => null,
+      setCached: () => {},
+      isConfigured: () => true,
+      runBatch: async (sub) => {
+        apiCalls += 1;
+        if (sub[0].id === 'v1') {
+          const map = new Map();
+          map.set('v1', [{ term: 'Python', group: 'technologies', level: 'required' }]);
+          return { resultsByVacancyId: map, totalTokens: 120 };
+        }
+        throw make503Error();
+      },
+      recordOutcome: () => makeEmptyUsageSnapshot(),
+      recordNotice: () => {},
+      sleep: async (ms) => {
+        sleepDelays.push(ms);
+        return true;
+      },
+    },
+  );
+
+  // 1 call for batch 1 + 3 calls for batch 2; batch 3 never attempted
+  assert.equal(apiCalls, 4);
+  assert.deepEqual(sleepDelays, [4500, 30_000, 30_000]);
+  assert.equal(result.completed, 1);
+  assert.equal(result.failed, 1);
+  assert.equal(result.stopReason, 'ai_error');
+  assert.equal(ws.vacancies[0].analysisStatus, 'done');
+  assert.equal(ws.vacancies[1].analysisStatus, 'failed');
+  assert.equal(ws.vacancies[2].analysisStatus, 'pending');
+});
+
+test('503 recovers on 3rd attempt after two 30s waits and continues to remaining batches', async () => {
+  const ws: WorkspaceState = {
+    vacancies: [makeVacancy('v1'), makeVacancy('v2')],
+    resumeText: '',
+    stopWords: [...DEFAULT_STOP_WORDS],
+    synonymGroups: [],
+    lastCollectionNotice: null,
+    lastAnalysisNotice: null,
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  let v1Attempts = 0;
+  let totalCalls = 0;
+  const sleepDelays: number[] = [];
+
+  const result = await runAnalysis(
+    ['v1', 'v2'],
+    { batchSize: 1, delayMs: 4500, model: 'gemini-4-hydrogen' },
+    new AbortController().signal,
+    {
+      loadWs: () => ws,
+      saveWs: (next) => next,
+      getCached: () => null,
+      setCached: () => {},
+      isConfigured: () => true,
+      runBatch: async (sub) => {
+        totalCalls += 1;
+        if (sub[0].id === 'v1') {
+          v1Attempts += 1;
+          if (v1Attempts < 3) {
+            throw make503Error();
+          }
+        }
+        const map = new Map();
+        map.set(sub[0].id, [{ term: 'Python', group: 'technologies', level: 'required' }]);
+        return { resultsByVacancyId: map, totalTokens: 100 };
+      },
+      recordOutcome: () => makeEmptyUsageSnapshot(),
+      recordNotice: () => {},
+      sleep: async (ms) => {
+        sleepDelays.push(ms);
+        return true;
+      },
+    },
+  );
+
+  assert.equal(v1Attempts, 3);
+  assert.equal(totalCalls, 4);
+  assert.deepEqual(sleepDelays, [30_000, 30_000, 4500]);
+  assert.equal(result.completed, 2);
+  assert.equal(result.failed, 0);
+  assert.equal(result.stopReason, undefined);
+  assert.equal(ws.vacancies[0].analysisStatus, 'done');
+  assert.equal(ws.vacancies[1].analysisStatus, 'done');
+});
+
+

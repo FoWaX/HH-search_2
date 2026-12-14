@@ -119,6 +119,11 @@ export interface ClassifiedGeminiError {
   retryable: boolean;
 }
 
+export function isGemini503Error(errInfo: ClassifiedGeminiError | null | undefined): boolean {
+  if (!errInfo) return false;
+  return errInfo.httpStatus === 503 || errInfo.apiStatus === 'UNAVAILABLE';
+}
+
 interface ParsedGoogleErrorDetails {
   httpStatus?: number;
   apiStatus?: string;

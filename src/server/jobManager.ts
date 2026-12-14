@@ -18,6 +18,7 @@ import {
   classifyGeminiError,
   computeDescriptionHash,
   executeBatchWithSplitRecovery,
+  isGemini503Error,
   isGeminiConfigured,
   resolveGeminiModel,
 } from './geminiAnalyzer';
@@ -60,6 +61,9 @@ export interface AnalysisRunnerDeps {
   recordNotice: (notice: RunNotice) => void;
   sleep: (ms: number, signal: AbortSignal) => Promise<boolean>;
 }
+
+export const GEMINI_BATCH_MAX_ATTEMPTS = 3;
+export const GEMINI_503_RETRY_DELAY_MS = 30_000;
 
 let activeJob: ActiveJobState | null = null;
 let activeAbortController: AbortController | null = null;
@@ -900,10 +904,11 @@ export async function runAnalysis(
         let batchPartialLastError: unknown;
         let lastErrInfo: ReturnType<typeof classifyGeminiError> | null = null;
 
-        // Smart retry for transient RPM 429 / 503 (honors Google retryDelay;
+        // Smart retry for transient RPM 429 / 503 (for 503 UNAVAILABLE: waits 30s between up to 3 attempts,
+        // and if all 3 attempts fail with 503, stops the whole run without attempting remaining batches;
         // never retries daily RPD exhaustion or unsupported location; splits batch in half on truncated JSON
         // and preserves any successful half even if the other half fails).
-        for (let attempt = 0; attempt < 3; attempt += 1) {
+        for (let attempt = 0; attempt < GEMINI_BATCH_MAX_ATTEMPTS; attempt += 1) {
           if (signal.aborted) {
             stopReason = 'stopped_by_user';
             break;
@@ -986,6 +991,7 @@ export async function runAnalysis(
             }
             const durationMs = Date.now() - reqStartedAt;
             lastErrInfo = classifyGeminiError(err);
+            const is503 = isGemini503Error(lastErrInfo);
             if (subCallsRecorded === 0) {
               deps.recordOutcome({
                 model,
@@ -997,9 +1003,9 @@ export async function runAnalysis(
             }
             appendActivityLog({
               category: 'gemini',
-              level: lastErrInfo.retryable && attempt < 2 ? 'warn' : 'error',
+              level: lastErrInfo.retryable && attempt < GEMINI_BATCH_MAX_ATTEMPTS - 1 ? 'warn' : 'error',
               action: 'gemini.batch.error',
-              message: `Ошибка Gemini (${model}) на пакете ${bIdx + 1}/${batches.length}, попытка ${attempt + 1}/3: ${lastErrInfo.message}`,
+              message: `Ошибка Gemini (${model}) на пакете ${bIdx + 1}/${batches.length}, попытка ${attempt + 1}/${GEMINI_BATCH_MAX_ATTEMPTS}: ${lastErrInfo.message}`,
               details: {
                 model,
                 batchIndex: bIdx + 1,
@@ -1015,14 +1021,21 @@ export async function runAnalysis(
                 rawDetail: lastErrInfo.rawDetail,
               },
             });
-            if (!lastErrInfo.retryable || attempt === 2) {
+            if (!lastErrInfo.retryable || attempt === GEMINI_BATCH_MAX_ATTEMPTS - 1) {
               break;
             }
-            const backoffMs = lastErrInfo.retryAfterSec
-              ? Math.min(65000, Math.max(5000, (lastErrInfo.retryAfterSec + 2) * 1000))
-              : (attempt + 1) * 7500;
+            const backoffMs = is503
+              ? lastErrInfo.retryAfterSec
+                ? Math.min(65000, Math.max(GEMINI_503_RETRY_DELAY_MS, (lastErrInfo.retryAfterSec + 2) * 1000))
+                : GEMINI_503_RETRY_DELAY_MS
+              : lastErrInfo.retryAfterSec
+                ? Math.min(65000, Math.max(5000, (lastErrInfo.retryAfterSec + 2) * 1000))
+                : (attempt + 1) * 7500;
             if (activeJob) {
-              activeJob.stage = `Пауза ${Math.round(backoffMs / 1000)} сек перед повтором пакета ${bIdx + 1} (${lastErrInfo.httpStatus ?? 'временный сбой'})…`;
+              const waitSec = Math.round(backoffMs / 1000);
+              activeJob.stage = is503
+                ? `Ошибка 503 на пакете ${bIdx + 1}/${batches.length} — ждём ${waitSec} сек перед попыткой ${attempt + 2} из ${GEMINI_BATCH_MAX_ATTEMPTS}…`
+                : `Пауза ${waitSec} сек перед повтором пакета ${bIdx + 1} (${lastErrInfo.httpStatus ?? 'временный сбой'})…`;
             }
             const waited = await deps.sleep(backoffMs, signal);
             if (!waited) {
@@ -1052,6 +1065,31 @@ export async function runAnalysis(
 
           if (activeJob) {
             activeJob.failed = failed;
+          }
+
+          if (isGemini503Error(lastErrInfo)) {
+            stopReason = 'ai_error';
+            const remainingBatches = batches.length - (bIdx + 1);
+            warningMessage = `Пакет ${bIdx + 1} из ${batches.length} не прошёл за ${GEMINI_BATCH_MAX_ATTEMPTS} попытки (пауза по ${Math.round(GEMINI_503_RETRY_DELAY_MS / 1000)} сек) из-за ошибки 503 UNAVAILABLE на стороне Google. ${
+              remainingBatches > 0
+                ? `Прогон остальных пакетов (${remainingBatches}) остановлен, чтобы не тратить дневной лимит впустую; `
+                : ''
+            }уже разобранные вакансии сохранены.`;
+            appendActivityLog({
+              category: 'gemini',
+              level: 'error',
+              action: 'gemini.analyze.stopped_on_503',
+              message: warningMessage,
+              details: {
+                model,
+                failedBatchIndex: bIdx + 1,
+                batchesTotal: batches.length,
+                remainingBatchesSkipped: remainingBatches,
+                attempts: GEMINI_BATCH_MAX_ATTEMPTS,
+                retryDelayMs: GEMINI_503_RETRY_DELAY_MS,
+              },
+            });
+            break;
           }
 
           if (
