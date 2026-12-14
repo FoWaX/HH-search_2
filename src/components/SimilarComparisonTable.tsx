@@ -138,8 +138,10 @@ export function SimilarComparisonTable({ vacancies }: SimilarComparisonTableProp
                           {skill}
                         </span>
                       ))
+                    ) : v.keySkillsStatus === 'parse_unconfirmed' ? (
+                      <span className="text-[11px] text-amber-700">теги не прочитались</span>
                     ) : (
-                      <span className="text-[11px] text-slate-400">Теги навыков на hh.ru не указаны</span>
+                      <span className="text-[11px] text-slate-400">тегов нет на hh</span>
                     )}
                   </div>
                 </div>
@@ -237,7 +239,17 @@ export function SimilarComparisonTable({ vacancies }: SimilarComparisonTableProp
                       </span>
                     ))}
                     {v.keySkills.length === 0 && (
-                      <span className="text-[11px] text-slate-400">Теги навыков на hh.ru не указаны</span>
+                      <span
+                        className={
+                          v.keySkillsStatus === 'parse_unconfirmed'
+                            ? 'text-[11px] text-amber-700'
+                            : 'text-[11px] text-slate-400'
+                        }
+                      >
+                        {v.keySkillsStatus === 'parse_unconfirmed'
+                          ? 'теги не прочитались'
+                          : 'тегов нет на hh'}
+                      </span>
                     )}
                   </div>
                 </div>

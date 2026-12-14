@@ -370,5 +370,197 @@ test('extractConversationalAtsKeywords complements formal extraction with everyd
   assert.equal(terms.includes('SLA'), true);
 });
 
+test('Merges phrase/inflection/case/spelling variants: Интеграция с X, Nest.js/NestJS, ревью/Код-ревью', () => {
+  const vacancies: Vacancy[] = [
+    {
+      id: 'v1',
+      title: 'Backend-разработчик',
+      company: 'Alpha',
+      area: 'Москва',
+      experience: '3-6 лет',
+      description: 'NestJS и ревью кода',
+      keySkills: ['Nest.js', 'Java'],
+      source: 'hh_search',
+      collectedAt: '2026-01-01T00:00:00Z',
+      analysisStatus: 'done',
+      extractedKeywords: [
+        { term: 'Интеграция с 1С', group: 'tasks', level: 'required' },
+        { term: 'Nest.js', group: 'technologies', level: 'required' },
+        { term: 'ревью', group: 'tasks', level: 'plus' },
+        { term: 'рефакторинг', group: 'tasks', level: 'required' },
+        { term: 'Java', group: 'technologies', level: 'required' },
+      ],
+    },
+    {
+      id: 'v2',
+      title: 'Backend-разработчик',
+      company: 'Beta',
+      area: 'Москва',
+      experience: '3-6 лет',
+      description: 'Nest.js и Код-ревью',
+      keySkills: ['NestJS', 'JavaScript'],
+      source: 'hh_search',
+      collectedAt: '2026-01-01T00:00:00Z',
+      analysisStatus: 'done',
+      extractedKeywords: [
+        { term: 'Интеграции с 1С', group: 'tasks', level: 'required' },
+        { term: 'NestJS', group: 'technologies', level: 'required' },
+        { term: 'Код-ревью', group: 'tasks', level: 'required' },
+        { term: 'Рефакторинг', group: 'tasks', level: 'required' },
+        { term: 'JavaScript', group: 'technologies', level: 'required' },
+      ],
+    },
+    {
+      id: 'v3',
+      title: 'Backend-разработчик',
+      company: 'Gamma',
+      area: 'Москва',
+      experience: '3-6 лет',
+      description: 'nestjs, code review',
+      keySkills: ['nestjs'],
+      source: 'hh_search',
+      collectedAt: '2026-01-01T00:00:00Z',
+      analysisStatus: 'done',
+      extractedKeywords: [
+        { term: 'интеграции с 1С', group: 'tasks', level: 'plus' },
+        { term: 'nestjs', group: 'technologies', level: 'required' },
+        { term: 'Code Review', group: 'tasks', level: 'required' },
+      ],
+    },
+  ];
+
+  // Must merge automatically EVEN with empty synonymGroups (existing saved workspaces)
+  const summary = computeAnalytics(vacancies, 'Опыт с NestJS и проведением ревью.', [], []);
+
+  const integrationRows = summary.textKeywords.filter((k) => k.term.toLowerCase().includes('1с'));
+  assert.equal(integrationRows.length, 1);
+  assert.equal(integrationRows[0].term, 'Интеграция с 1С');
+  assert.equal(integrationRows[0].vacancyCount, 3);
+  assert.equal(integrationRows[0].requiredCount, 2);
+  assert.equal(integrationRows[0].plusCount, 1);
+
+  const nestRows = summary.textKeywords.filter((k) => k.term.toLowerCase().includes('nest'));
+  assert.equal(nestRows.length, 1);
+  assert.equal(nestRows[0].vacancyCount, 3);
+  assert.equal(nestRows[0].inResume, true);
+
+  const nestTagRows = summary.hhTags.filter((t) => t.tag.toLowerCase().includes('nest'));
+  assert.equal(nestTagRows.length, 1);
+  assert.equal(nestTagRows[0].vacancyCount, 3);
+  assert.equal(nestTagRows[0].inResume, true);
+
+  const reviewRows = summary.textKeywords.filter((k) => k.term.toLowerCase().includes('ревью'));
+  assert.equal(reviewRows.length, 1);
+  assert.equal(reviewRows[0].term, 'Код-ревью');
+  assert.equal(reviewRows[0].vacancyCount, 3);
+  assert.equal(reviewRows[0].inResume, true);
+
+  const refactorRows = summary.textKeywords.filter((k) => k.term.toLowerCase() === 'рефакторинг');
+  assert.equal(refactorRows.length, 1);
+  assert.equal(refactorRows[0].term, 'Рефакторинг');
+  assert.equal(refactorRows[0].vacancyCount, 2);
+
+  // Strict non-regression: Java and JavaScript remain strictly separate
+  assert.equal(summary.textKeywords.some((k) => k.term === 'Java'), true);
+  assert.equal(summary.textKeywords.some((k) => k.term === 'JavaScript'), true);
+});
+
+test('General atsKeywords (поддержка, анализ, нагрузка, безопасность, оптимизация) require an object and never appear standalone', () => {
+  const bareText = [
+    'Обязанности:',
+    '— Поддержка и развитие проектов в компании',
+    '— Анализ и проектирование систем',
+    '— Оптимизация и рефакторинг',
+    '— Безопасность в компании и надежность',
+    '— Работа под нагрузкой',
+  ].join('\n');
+
+  const bareTerms = extractConversationalAtsKeywords(bareText).map((k) => k.term.toLowerCase());
+  for (const forbidden of ['поддержка', 'анализ', 'нагрузка', 'безопасность', 'оптимизация']) {
+    assert.equal(bareTerms.includes(forbidden), false, `Bare general word "${forbidden}" must NOT be emitted`);
+  }
+  assert.equal(bareTerms.some((t) => t.startsWith('поддержка ')), false);
+  assert.equal(bareTerms.some((t) => t.startsWith('анализ ')), false);
+  assert.equal(bareTerms.some((t) => t.startsWith('оптимизация ')), false);
+
+  const objectBoundText = [
+    'Обязанности:',
+    '— Поддержка пользователей и поддержка 24/7',
+    '— Анализ логов и анализ требований',
+    '— Оптимизация SQL-запросов и оптимизация баз данных',
+    '— Информационная безопасность и безопасность данных',
+    '— Высокая нагрузка, нагрузочное тестирование, снижение нагрузки на БД',
+  ].join('\n');
+
+  const extractedTerms = extractConversationalAtsKeywords(objectBoundText).map((k) => k.term);
+  for (const forbidden of ['поддержка', 'анализ', 'нагрузка', 'безопасность', 'оптимизация']) {
+    assert.equal(extractedTerms.includes(forbidden), false, `Standalone "${forbidden}" must NOT appear`);
+  }
+  for (const expected of [
+    'поддержка пользователей',
+    'поддержка 24/7',
+    'анализ логов',
+    'анализ требований',
+    'оптимизация SQL-запросов',
+    'оптимизация баз данных',
+    'информационная безопасность',
+    'безопасность данных',
+    'высокая нагрузка',
+    'нагрузочное тестирование',
+    'нагрузка на БД',
+  ]) {
+    assert.ok(extractedTerms.includes(expected), `Expected object-bound ATS phrase "${expected}" in [${extractedTerms.join(', ')}]`);
+  }
+});
+
+test('Excel Vacancies sheet writes "тегов нет на hh" for hh.ru vacancies with empty keySkills', () => {
+  const vacancies: Vacancy[] = [
+    {
+      id: 'hh-1',
+      hhId: '1',
+      title: 'Python-разработчик',
+      company: 'A',
+      area: 'Москва',
+      experience: '1-3 года',
+      description: 'Python',
+      keySkills: [],
+      keySkillsStatus: 'empty_on_hh',
+      source: 'hh_search',
+      collectedAt: '2026-01-01T00:00:00Z',
+      analysisStatus: 'done',
+      extractedKeywords: [{ term: 'Python', group: 'technologies', level: 'required' }],
+    },
+    {
+      id: 'hh-2',
+      hhId: '2',
+      title: 'Go-разработчик',
+      company: 'B',
+      area: 'Москва',
+      experience: '1-3 года',
+      description: 'Go',
+      keySkills: [],
+      keySkillsStatus: 'parse_unconfirmed',
+      source: 'hh_search',
+      collectedAt: '2026-01-01T00:00:00Z',
+      analysisStatus: 'done',
+      extractedKeywords: [{ term: 'Go', group: 'technologies', level: 'required' }],
+    },
+  ];
+  const analytics = computeAnalytics(vacancies, '', [], []);
+  const bytes = buildExcelWorkbookBytes({
+    analytics,
+    vacancies,
+    stopWords: [],
+    synonymGroups: [],
+    lastCollectionNotice: null,
+    lastAnalysisNotice: null,
+  });
+  const wb = XLSX.read(bytes, { type: 'array' });
+  const rows = XLSX.utils.sheet_to_json<Array<string | number>>(wb.Sheets['Вакансии'], { header: 1 });
+  assert.equal(rows[1]?.[8], 'тегов нет на hh');
+  assert.equal(rows[2]?.[8], 'не прочитались');
+});
+
+
 
 

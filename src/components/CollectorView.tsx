@@ -1212,7 +1212,7 @@ export function CollectorView({
 
                               {v.keySkills.length > 0 && (
                                 <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                                  {v.keySkills.slice(0, 8).map((skill) => (
+                                  {v.keySkills.slice(0, 15).map((skill) => (
                                     <span
                                       key={skill}
                                       className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] text-slate-700"
@@ -1220,13 +1220,13 @@ export function CollectorView({
                                       {skill}
                                     </span>
                                   ))}
-                                  {v.keySkills.length > 8 && (
+                                  {v.keySkills.length > 15 && (
                                     <button
                                       type="button"
                                       onClick={() => setExpandedId(isOpen ? null : v.id)}
                                       className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[11px] text-slate-500 hover:border-slate-300 hover:text-slate-800 cursor-pointer"
                                     >
-                                      +{v.keySkills.length - 8}
+                                      +{v.keySkills.length - 15}
                                     </button>
                                   )}
                                 </div>
@@ -1248,7 +1248,25 @@ export function CollectorView({
                         </td>
 
                         <td className="px-3 py-3 align-top text-right font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
-                          {v.keySkills.length}
+                          {v.keySkills.length > 0 ? (
+                            v.keySkills.length
+                          ) : v.keySkillsStatus === 'parse_unconfirmed' ? (
+                            <span
+                              className="font-sans text-[11px] font-medium text-amber-700"
+                              title="Не удалось подтвердить блок тегов навыков на странице hh.ru"
+                            >
+                              не прочитались
+                            </span>
+                          ) : v.source === 'manual' ? (
+                            <span className="font-sans text-[11px] text-slate-400">не указаны</span>
+                          ) : (
+                            <span
+                              className="font-sans text-[11px] text-slate-400"
+                              title="Работодатель не заполнил блок «Ключевые навыки» на hh.ru"
+                            >
+                              тегов нет на hh
+                            </span>
+                          )}
                         </td>
 
                         <td className="px-3 py-3 align-top text-right font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
@@ -1340,7 +1358,13 @@ export function CollectorView({
                                 Теги ключевых навыков hh.ru ({v.keySkills.length})
                               </p>
                               <p className="mt-1 text-slate-600">
-                                {v.keySkills.length > 0 ? v.keySkills.join(' · ') : 'Теги не указаны в вакансии'}
+                                {v.keySkills.length > 0
+                                  ? v.keySkills.join(' · ')
+                                  : v.keySkillsStatus === 'parse_unconfirmed'
+                                    ? 'Теги не удалось прочитать со страницы hh.ru'
+                                    : v.source === 'manual'
+                                      ? 'Теги не указаны'
+                                      : 'тегов нет на hh'}
                               </p>
                             </div>
 

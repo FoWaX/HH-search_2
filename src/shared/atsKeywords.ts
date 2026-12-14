@@ -99,9 +99,9 @@ const ATS_KEYWORD_RULES: ReadonlyArray<AtsKeywordRule> = [
     pattern: /(?<![\p{L}\p{N}_-])(?:дежурств(?:о|а|е|ами|ах)?|он-?колл(?:а|е|ы)?|on-?call)(?![\p{L}\p{N}_-])/iu,
   },
   {
-    term: 'ревью',
+    term: 'Код-ревью',
     group: 'tasks',
-    pattern: /(?<![\p{L}\p{N}_-])(?:ревью|code\s+review)(?![\p{L}\p{N}_-])/iu,
+    pattern: /(?<![\p{L}\p{N}_-])(?:код[\s-]+ревью|ревью(?:\s+кода)?|code[\s-]+review)(?![\p{L}\p{N}_-])/iu,
   },
   {
     term: 'дейлики',
@@ -239,6 +239,9 @@ const ATS_KEYWORD_RULES: ReadonlyArray<AtsKeywordRule> = [
   { term: 'RTO', group: 'domain', pattern: /(?<![\p{L}\p{N}_+#.])rto(?![\p{L}\p{N}_+#])/iu },
 
   // --- Core standalone ATS working nouns ---
+  // Note: general nouns ("поддержка", "анализ", "нагрузка", "безопасность", "оптимизация")
+  // are intentionally NOT listed here as standalone terms — they are extracted ONLY together
+  // with their object/qualifier via extractObjectBoundAtsKeywords().
   {
     term: 'мониторинг',
     group: 'tasks',
@@ -250,24 +253,14 @@ const ATS_KEYWORD_RULES: ReadonlyArray<AtsKeywordRule> = [
     pattern: /(?<![\p{L}\p{N}_-])архитектур(?:а|ы|у|ой|е)(?![\p{L}\p{N}_-])/iu,
   },
   {
-    term: 'интеграции',
+    term: 'интеграция',
     group: 'tasks',
     pattern: /(?<![\p{L}\p{N}_-])интеграци(?:я|и|ю|ей|й|ям|ями|ях)(?![\p{L}\p{N}_-])/iu,
-  },
-  {
-    term: 'нагрузка',
-    group: 'domain',
-    pattern: /(?<![\p{L}\p{N}_-])(?:нагрузк(?:а|и|у|ой|е|ам|ами|ах)|нагрузочн[а-я]+)(?![\p{L}\p{N}_-])/iu,
   },
   {
     term: 'производительность',
     group: 'domain',
     pattern: /(?<![\p{L}\p{N}_-])производительност(?:ь|и|ью)(?![\p{L}\p{N}_-])/iu,
-  },
-  {
-    term: 'безопасность',
-    group: 'domain',
-    pattern: /(?<![\p{L}\p{N}_-])(?:безопасност(?:ь|и|ью)|инфобез(?:а|е|ом)?|кибербезопасност(?:ь|и|ью))(?![\p{L}\p{N}_-])/iu,
   },
   {
     term: 'автоматизация',
@@ -278,11 +271,6 @@ const ATS_KEYWORD_RULES: ReadonlyArray<AtsKeywordRule> = [
     term: 'документация',
     group: 'tasks',
     pattern: /(?<![\p{L}\p{N}_-])(?:документаци(?:я|и|ю|ей)|документирован(?:ие|ия|ием|ии))(?![\p{L}\p{N}_-])/iu,
-  },
-  {
-    term: 'оптимизация',
-    group: 'tasks',
-    pattern: /(?<![\p{L}\p{N}_-])оптимизаци(?:я|и|ю|ей)(?![\p{L}\p{N}_-])/iu,
   },
   {
     term: 'масштабирование',
@@ -315,11 +303,6 @@ const ATS_KEYWORD_RULES: ReadonlyArray<AtsKeywordRule> = [
     pattern: /(?<![\p{L}\p{N}_-])профилирован(?:ие|ия|ием|ии)(?![\p{L}\p{N}_-])/iu,
   },
   {
-    term: 'поддержка',
-    group: 'tasks',
-    pattern: /(?<![\p{L}\p{N}_-])(?:поддержк(?:а|и|у|ой|е)|саппорт(?:а|е|ом)?)(?![\p{L}\p{N}_-])/iu,
-  },
-  {
     term: 'сопровождение',
     group: 'tasks',
     pattern: /(?<![\p{L}\p{N}_-])сопровожден(?:ие|ия|ием|ии)(?![\p{L}\p{N}_-])/iu,
@@ -339,12 +322,211 @@ const ATS_KEYWORD_RULES: ReadonlyArray<AtsKeywordRule> = [
     group: 'tasks',
     pattern: /(?<![\p{L}\p{N}_-])администрирован(?:ие|ия|ием|ии)(?![\p{L}\p{N}_-])/iu,
   },
+];
+
+// Filler / non-object words that must NEVER serve as the object of general words
+// ("поддержка и развитие", "анализ в компании", "оптимизация для нас", etc.)
+const INVALID_OBJECT_WORDS = new Set([
+  'и', 'или', 'а', 'но', 'да', 'либо', 'в', 'во', 'на', 'с', 'со', 'по', 'для', 'от', 'до',
+  'из', 'к', 'ко', 'о', 'об', 'при', 'без', 'над', 'под', 'через', 'между', 'у', 'за', 'про',
+  'что', 'чтобы', 'как', 'если', 'где', 'когда', 'который', 'которая', 'которое', 'которые',
+  'которых', 'которому', 'которой', 'также', 'тоже', 'только', 'даже', 'уже', 'еще', 'ещё',
+  'не', 'ни', 'нет', 'все', 'всё', 'всех', 'всем', 'этого', 'этой', 'этих', 'этот', 'эта',
+  'наш', 'наша', 'наше', 'наши', 'наших', 'нашей', 'нашего', 'свой', 'своих', 'своей',
+  'будет', 'может', 'нужно', 'необходимо', 'должен', 'является', 'включая', 'включает',
+  'плюсом', 'преимуществом', 'желательно', 'приветствуется', 'компании', 'команды', 'команде',
+  'опыт', 'знание', 'умение', 'навыки', 'развитие', 'развития', 'разработка', 'разработки',
+  'сопровождение', 'внедрение', 'тестирование', 'проектирование', 'администрирование',
+  'доработка', 'улучшение', 'настройка', 'обеспечение', 'ведение', 'проведение', 'контроль',
+  'участие', 'работа', 'работ', 'задач', 'задачи', 'других', 'другие', 'иных', 'новых', 'текущих',
+  'существующих', 'действующих', 'различных', 'всевозможных',
+]);
+
+const ADJECTIVE_LIKE_RE =
+  /^[а-яё]{4,}(?:ых|их|ого|его|ой|ей|ые|ие|ым|им|ую|юю|ая|яя|ое|ее|ый)$/i;
+
+const OBJECT_TOKEN_RE = /^([a-zа-яё0-9+#._/-]+)/iu;
+
+function formatObjectToken(token: string): string {
+  // Preserve uppercase acronyms / mixed-case tech names (SQL-запросов, БД, API, 1С, 24/7, IT-инфраструктуры)
+  if (/[A-ZА-ЯЁ]{2,}/.test(token) || /[a-z][A-Z]/.test(token) || /\d/.test(token)) {
+    return token;
+  }
+  return token.toLowerCase();
+}
+
+function captureObjectAfterMatch(tail: string): string | null {
+  // Only allow horizontal whitespace directly after the head word (never cross punctuation like , ; . : —)
+  const wsMatch = tail.match(/^[\t \u00A0]+/);
+  if (!wsMatch) return null;
+
+  let cursor = wsMatch[0].length;
+  const firstMatch = tail.slice(cursor).match(OBJECT_TOKEN_RE);
+  if (!firstMatch) return null;
+
+  const firstRaw = firstMatch[1].replace(/^[.,;:!?()[\]«»"']+|[.,;:!?()[\]«»"']+$/g, '');
+  const firstLower = firstRaw.toLowerCase().replace(/ё/g, 'е');
+  if (!firstRaw || firstRaw.length < 2 || INVALID_OBJECT_WORDS.has(firstLower)) {
+    return null;
+  }
+
+  const captured = [formatObjectToken(firstRaw)];
+  cursor += firstMatch[0].length;
+
+  // Capture a 2nd word when the 1st word is a modifier adjective (e.g. "сложных запросов", "высоконагруженных сервисов")
+  // or a two-word Russian IT object ("баз данных" / "базы данных" / "базу данных", "работы <X>")
+  const isNounWithAdjEnding = /^(?:данных|пользователей|сервисов|сетей|систем|приложений|требований|решений|событий)$/i.test(firstLower);
+  const needsSecondWord =
+    (!isNounWithAdjEnding && ADJECTIVE_LIKE_RE.test(firstRaw)) ||
+    /^(?:баз(?:а|ы|у|е)?|работ(?:ы|у|е)?|веб|бизнес)$/i.test(firstLower);
+
+  if (needsSecondWord) {
+    const ws2 = tail.slice(cursor).match(/^[\t \u00A0]+/);
+    if (ws2) {
+      const secondMatch = tail.slice(cursor + ws2[0].length).match(OBJECT_TOKEN_RE);
+      if (secondMatch) {
+        const secondRaw = secondMatch[1].replace(/^[.,;:!?()[\]«»"']+|[.,;:!?()[\]«»"']+$/g, '');
+        const secondLower = secondRaw.toLowerCase().replace(/ё/g, 'е');
+        if (secondRaw && secondRaw.length >= 2 && !INVALID_OBJECT_WORDS.has(secondLower)) {
+          captured.push(formatObjectToken(secondRaw));
+        }
+      }
+    }
+  }
+
+  // Reject dangling single adjective with no noun object (e.g. "поддержка сложных")
+  if (captured.length === 1 && !isNounWithAdjEnding && ADJECTIVE_LIKE_RE.test(firstRaw)) {
+    return null;
+  }
+
+  return captured.join(' ');
+}
+
+interface ObjectBoundHead {
+  canonicalHead: string;
+  group: KeywordGroup;
+  headPattern: RegExp;
+}
+
+const OBJECT_BOUND_HEADS: ReadonlyArray<ObjectBoundHead> = [
   {
-    term: 'анализ',
+    canonicalHead: 'поддержка',
     group: 'tasks',
-    pattern: /(?<![\p{L}\p{N}_-])анализ(?:а|е|ом|у)?(?![\p{L}\p{N}_-])/iu,
+    headPattern: /(?<![\p{L}\p{N}_-])поддержк(?:а|и|у|ой|е)(?![\p{L}\p{N}_-])/giu,
+  },
+  {
+    canonicalHead: 'анализ',
+    group: 'tasks',
+    headPattern: /(?<![\p{L}\p{N}_-])анализ(?:а|у|ом|е)?(?![\p{L}\p{N}_-])/giu,
+  },
+  {
+    canonicalHead: 'оптимизация',
+    group: 'tasks',
+    headPattern: /(?<![\p{L}\p{N}_-])оптимизаци(?:я|и|ю|ей|е)(?![\p{L}\p{N}_-])/giu,
+  },
+  {
+    canonicalHead: 'безопасность',
+    group: 'domain',
+    headPattern: /(?<![\p{L}\p{N}_-])безопасност(?:ь|и|ью)(?![\p{L}\p{N}_-])/giu,
   },
 ];
+
+const SECURITY_PREFIX_PATTERNS: ReadonlyArray<{ term: string; pattern: RegExp }> = [
+  {
+    term: 'информационная безопасность',
+    pattern: /(?<![\p{L}\p{N}_-])(?:информационн(?:ая|ой|ую)\s+безопасност(?:ь|и|ью)|инфобез(?:а|е|ом)?)(?![\p{L}\p{N}_-])/iu,
+  },
+  {
+    term: 'кибербезопасность',
+    pattern: /(?<![\p{L}\p{N}_-])кибербезопасност(?:ь|и|ью)(?![\p{L}\p{N}_-])/iu,
+  },
+  {
+    term: 'сетевая безопасность',
+    pattern: /(?<![\p{L}\p{N}_-])сетев(?:ая|ой|ую)\s+безопасност(?:ь|и|ью)(?![\p{L}\p{N}_-])/iu,
+  },
+  {
+    term: 'облачная безопасность',
+    pattern: /(?<![\p{L}\p{N}_-])облачн(?:ая|ой|ую)\s+безопасност(?:ь|и|ью)(?![\p{L}\p{N}_-])/iu,
+  },
+  {
+    term: 'прикладная безопасность',
+    pattern: /(?<![\p{L}\p{N}_-])прикладн(?:ая|ой|ую)\s+безопасност(?:ь|и|ью)(?![\p{L}\p{N}_-])/iu,
+  },
+];
+
+const LOAD_QUALIFIED_PATTERNS: ReadonlyArray<{ term: string; group: KeywordGroup; pattern: RegExp }> = [
+  {
+    term: 'высокая нагрузка',
+    group: 'domain',
+    pattern: /(?<![\p{L}\p{N}_-])высок(?:ая|ой|ую|ие|их|им|ими)\s+нагрузк(?:а|и|у|ой|е|ам|ами|ах|ок)?(?![\p{L}\p{N}_-])|(?<![\p{L}\p{N}_-])высок(?:их|ими)\s+нагрузок(?![\p{L}\p{N}_-])/iu,
+  },
+  {
+    term: 'пиковая нагрузка',
+    group: 'domain',
+    pattern: /(?<![\p{L}\p{N}_-])пиков(?:ая|ой|ую|ые|ых|ым|ыми)\s+нагруз(?:к(?:а|и|у|ой|е|ам|ами|ах)|ок)(?![\p{L}\p{N}_-])/iu,
+  },
+  {
+    term: 'нагрузочное тестирование',
+    group: 'tasks',
+    pattern: /(?<![\p{L}\p{N}_-])нагрузочн(?:ое|ого|ому|ым|ом)\s+тестирован(?:ие|ия|ию|ием|ии)(?![\p{L}\p{N}_-])/iu,
+  },
+];
+
+const LOAD_ON_OBJECT_RE =
+  /(?<![\p{L}\p{N}_-])нагруз(?:к(?:а|и|у|ой|е|ам|ами|ах)|ок)\s+на(?![\p{L}\p{N}_-])/giu;
+
+/**
+ * Extracts general ATS nouns ("поддержка", "анализ", "нагрузка", "безопасность", "оптимизация")
+ * ONLY when paired with a concrete object or qualifier (e.g. "поддержка пользователей",
+ * "анализ логов", "оптимизация запросов", "безопасность данных", "высокая нагрузка").
+ */
+function extractObjectBoundAtsKeywords(line: string, level: RequirementLevel): ExtractedKeyword[] {
+  const results: ExtractedKeyword[] = [];
+
+  for (const spec of OBJECT_BOUND_HEADS) {
+    spec.headPattern.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = spec.headPattern.exec(line)) !== null) {
+      const tail = line.slice(m.index + m[0].length);
+      const objectPart = captureObjectAfterMatch(tail);
+      if (objectPart) {
+        results.push({
+          term: `${spec.canonicalHead} ${objectPart}`,
+          group: spec.group,
+          level,
+        });
+      }
+    }
+  }
+
+  for (const secRule of SECURITY_PREFIX_PATTERNS) {
+    if (secRule.pattern.test(line)) {
+      results.push({ term: secRule.term, group: 'domain', level });
+    }
+  }
+
+  for (const loadRule of LOAD_QUALIFIED_PATTERNS) {
+    if (loadRule.pattern.test(line)) {
+      results.push({ term: loadRule.term, group: loadRule.group, level });
+    }
+  }
+
+  LOAD_ON_OBJECT_RE.lastIndex = 0;
+  let loadMatch: RegExpExecArray | null;
+  while ((loadMatch = LOAD_ON_OBJECT_RE.exec(line)) !== null) {
+    const tail = line.slice(loadMatch.index + loadMatch[0].length);
+    const objectPart = captureObjectAfterMatch(tail);
+    if (objectPart) {
+      results.push({
+        term: `нагрузка на ${objectPart}`,
+        group: 'domain',
+        level,
+      });
+    }
+  }
+
+  return results;
+}
 
 /**
  * Extracts everyday/conversational ATS keywords, standalone working nouns, and metrics
@@ -362,6 +544,16 @@ export function extractConversationalAtsKeywords(description: string): Extracted
   let inPlusSection = false;
   const found = new Map<string, ExtractedKeyword>();
 
+  const register = (item: ExtractedKeyword) => {
+    const dedupKey = item.term.toLowerCase().replace(/ё/g, 'е');
+    const existing = found.get(dedupKey);
+    if (!existing) {
+      found.set(dedupKey, item);
+    } else if (existing.level === 'plus' && item.level === 'required') {
+      existing.level = 'required';
+    }
+  };
+
   for (const line of lines) {
     // Track section headings (short lines ending with ":" or standalone headers)
     const isShortHeading = line.length <= 75;
@@ -376,16 +568,15 @@ export function extractConversationalAtsKeywords(description: string): Extracted
 
     for (const rule of ATS_KEYWORD_RULES) {
       if (!rule.pattern.test(line)) continue;
-      const existing = found.get(rule.term);
-      if (!existing) {
-        found.set(rule.term, {
-          term: rule.term,
-          group: rule.group,
-          level: lineLevel,
-        });
-      } else if (existing.level === 'plus' && lineLevel === 'required') {
-        existing.level = 'required';
-      }
+      register({
+        term: rule.term,
+        group: rule.group,
+        level: lineLevel,
+      });
+    }
+
+    for (const boundItem of extractObjectBoundAtsKeywords(line, lineLevel)) {
+      register(boundItem);
     }
   }
 

@@ -23,6 +23,7 @@ export interface Vacancy {
   salary?: string;
   description: string;
   keySkills: string[];
+  keySkillsStatus?: 'found' | 'empty_on_hh' | 'parse_unconfirmed';
   source: VacancySource;
   collectedAt: string;
   analysisStatus: AnalysisStatus;

@@ -1,5 +1,5 @@
 import { extractConversationalAtsKeywords } from './atsKeywords';
-import { isPhrasePresentInResume, matchTermInResume, normalizeText } from './matcher';
+import { getRussianInflectionBase, isPhrasePresentInResume, matchTermInResume, normalizeText } from './matcher';
 import type {
   AggregatedKeyword,
   AggregatedTag,
@@ -168,30 +168,136 @@ export function sanitizeExtractedKeywords(items: ExtractedKeyword[]): ExtractedK
   return Array.from(seen.values());
 }
 
+const BUILTIN_CANONICAL_ALIASES: ReadonlyMap<string, string> = new Map([
+  ['ревью', 'Код-ревью'],
+  ['ревью кода', 'Код-ревью'],
+  ['код ревью', 'Код-ревью'],
+  ['код-ревью', 'Код-ревью'],
+  ['code review', 'Код-ревью'],
+  ['code-review', 'Код-ревью'],
+  ['проведение код-ревью', 'Код-ревью'],
+  ['проведение код ревью', 'Код-ревью'],
+]);
+
 /**
- * Resolves a term to its canonical synonym display label and normalized key.
+ * Produces a canonical comparison key that folds:
+ * - case and ё/е differences
+ * - Unicode dashes and spaces around "/"
+ * - JS framework ".js" / "-js" / " js" / "js" spellings ("Nest.js" == "NestJS", "Node.js" == "NodeJS")
+ * - internal letter-to-letter hyphens ("код-ревью" == "код ревью", "SQL-запросы" == "SQL запросы")
+ * - Russian case/number inflections on Cyrillic words ("Интеграция с X" == "Интеграции с X")
+ * while keeping distinct technologies ("Java" vs "JavaScript", "C" vs "C++" vs "C#", "SQL" vs "PostgreSQL") strictly separate.
+ */
+export function canonicalizeTermKey(rawTerm: string): string {
+  let s = normalizeText(rawTerm);
+  if (!s) return '';
+
+  s = s
+    .replace(/[–—−]/g, '-')
+    .replace(/\s*\/\s*/g, '/')
+    .replace(/\bback[\s-]+end\b/g, 'backend')
+    .replace(/\bfront[\s-]+end\b/g, 'frontend')
+    .replace(/\bfull[\s-]+stack\b/g, 'fullstack')
+    .replace(/\bhigh[\s-]+load\b/g, 'highload')
+    .replace(/\bon[\s-]+call\b/g, 'oncall')
+    .replace(/\bci[\s-]+cd\b/g, 'ci/cd')
+    // Fold ".js" / "-js" / " js" suffixes on >=2-char Latin names ("nest.js" -> "nestjs", "node.js" -> "nodejs")
+    .replace(/(?<![a-z0-9])([a-z][a-z0-9]{1,})[.\-\s]js(?![a-z0-9])/g, '$1js')
+    // Fold hyphens between letters to spaces ("код-ревью" -> "код ревью", preserving "44-фз")
+    .replace(/(?<=[\p{L}])-(?=[\p{L}])/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const tokens = s.split(' ').map((tok) => {
+    if (tok === 'со') return 'с';
+    if (tok === 'во') return 'в';
+    if (/^[а-я]+$/.test(tok) && tok.length >= 4) {
+      return getRussianInflectionBase(tok);
+    }
+    return tok;
+  });
+
+  return tokens.join(' ');
+}
+
+/**
+ * Normalizes leading inflected Russian phrase heads to singular nominative initial form
+ * (e.g. "Интеграции с 1С" -> "Интеграция с 1С", "Оптимизации SQL-запросов" -> "Оптимизация SQL-запросов")
+ * without touching standalone plural terms like "Микросервисы", "Метрики", "Логи".
+ */
+function normalizePhraseHeadToInitialForm(label: string): string {
+  const trimmed = label.trim();
+  if (!trimmed.includes(' ')) return trimmed;
+
+  const firstSpace = trimmed.indexOf(' ');
+  const head = trimmed.slice(0, firstSpace);
+  const rest = trimmed.slice(firstSpace);
+
+  // Abstract -ция nouns in plural/oblique form ("Интеграции с X", "Оптимизации запросов", "Автоматизации тестов")
+  const ciaMatch = head.match(/^([А-ЯЁа-яё]{3,}ц)и(?:и|ю|ей|й|ям|ями|ях)$/);
+  if (ciaMatch) {
+    return `${ciaMatch[1]}ия${rest}`;
+  }
+
+  // Common verbal -ие nouns in oblique form ("Администрирования Linux", "Проектирования систем")
+  const ieMatch = head.match(/^([А-ЯЁа-яё]{3,}(?:ирован|ован|еван|ен|ан))и(?:я|ю|ем|и|й|ям|ями|ях)$/);
+  if (ieMatch) {
+    return `${ieMatch[1]}ие${rest}`;
+  }
+
+  // "Поддержки пользователей" / "Поддержкой пользователей" -> "Поддержка пользователей"
+  const podMatch = head.match(/^(поддержк)(?:и|у|ой|е)$/i);
+  if (podMatch) {
+    return `${podMatch[1]}а${rest}`;
+  }
+
+  return trimmed;
+}
+
+/**
+ * Resolves a term to its canonical synonym display label and canonical aggregation key.
  */
 export function resolveSynonym(
   rawTerm: string,
   synonymGroups: SynonymGroup[],
-): { key: string; display: string } {
+): { key: string; display: string; isCanonical: boolean } {
   const clean = rawTerm.trim();
   const norm = normalizeText(clean);
+  const canonKey = canonicalizeTermKey(clean);
 
+  // 1. User-configured synonym groups take highest priority (exact OR canonical spelling match)
   for (const group of synonymGroups) {
-    const normCanonical = normalizeText(group.canonical);
-    if (!normCanonical) continue;
-    if (norm === normCanonical) {
-      return { key: normCanonical, display: group.canonical.trim() };
+    const canonicalTrimmed = group.canonical.trim();
+    const normCanonical = normalizeText(canonicalTrimmed);
+    const groupCanonKey = canonicalizeTermKey(canonicalTrimmed);
+    if (!normCanonical || !groupCanonKey) continue;
+
+    if (norm === normCanonical || canonKey === groupCanonKey) {
+      return { key: groupCanonKey, display: canonicalTrimmed, isCanonical: true };
     }
     for (const alias of group.aliases) {
-      if (normalizeText(alias) === norm) {
-        return { key: normCanonical, display: group.canonical.trim() };
+      const normAlias = normalizeText(alias);
+      if (normAlias === norm || canonicalizeTermKey(alias) === canonKey) {
+        return { key: groupCanonKey, display: canonicalTrimmed, isCanonical: true };
       }
     }
   }
 
-  return { key: norm, display: clean };
+  // 2. Built-in canonical aliases (e.g. "ревью" -> "Код-ревью")
+  const builtinDisplay = BUILTIN_CANONICAL_ALIASES.get(norm) ?? BUILTIN_CANONICAL_ALIASES.get(canonKey);
+  if (builtinDisplay) {
+    return {
+      key: canonicalizeTermKey(builtinDisplay),
+      display: builtinDisplay,
+      isCanonical: true,
+    };
+  }
+
+  return {
+    key: canonKey || norm,
+    display: normalizePhraseHeadToInitialForm(clean),
+    isCanonical: false,
+  };
 }
 
 function buildStopWordSet(stopWords: string[], synonymGroups: SynonymGroup[]): Set<string> {
@@ -200,22 +306,45 @@ function buildStopWordSet(stopWords: string[], synonymGroups: SynonymGroup[]): S
     const norm = normalizeText(sw);
     if (!norm) continue;
     set.add(norm);
+    const canon = canonicalizeTermKey(sw);
+    if (canon) set.add(canon);
     const resolved = resolveSynonym(sw, synonymGroups);
     set.add(resolved.key);
   }
   return set;
 }
 
+function scoreDisplayLabel(label: string): number {
+  let score = 0;
+  // Prefer singular nominative Russian initial forms over plural/oblique forms
+  const firstWord = label.split(/\s+/)[0] ?? '';
+  if (/[А-ЯЁа-яё]/.test(firstWord)) {
+    if (/(?:ция|ние|ость|есть|ка|изм|инг|анализ)$/i.test(firstWord)) score += 6;
+    if (/(?:ции|ний|ями|ами|ах|ях|ов|ев)$/i.test(firstWord)) score -= 4;
+  }
+  // Prefer intentional capitalization ("NestJS", "Nest.js", "Рефакторинг") over all-lowercase
+  if (/[A-ZА-ЯЁ]/.test(label)) score += 3;
+  // Prefer clean mixed-case or capitalized form over ALL-CAPS Russian words
+  if (/^[А-ЯЁ\s-]+$/.test(label) && label.length > 4) score -= 2;
+  // Slight preference for ".js" notation when tied ("Nest.js" vs "NestJS")
+  if (/\.js$/i.test(label)) score += 1;
+  return score;
+}
+
 /**
- * Picks the best representative casing for a display label when merging raw variants
- * (prefers canonical synonym if matched, otherwise most frequent spelling).
+ * Picks the best representative display label when merging raw variants:
+ * prefers higher frequency, and breaks ties (or inflected vs initial Russian forms)
+ * toward singular nominative & proper capitalization.
  */
 function pickDisplayLabel(counts: Map<string, number>, fallback: string): string {
   let best = fallback;
-  let max = -1;
+  let bestCount = -1;
+  let bestScore = -Infinity;
   for (const [label, count] of counts.entries()) {
-    if (count > max) {
-      max = count;
+    const styleScore = scoreDisplayLabel(label);
+    if (count > bestCount || (count === bestCount && styleScore > bestScore)) {
+      bestCount = count;
+      bestScore = styleScore;
       best = label;
     }
   }
@@ -359,12 +488,30 @@ export function computeTitleStatistics(vacancies: Vacancy[]): TitleStatistics {
 }
 
 function resolveActiveOverride(
-  entry: ResumeMatchOverrideEntry | undefined,
+  overrides: Record<string, ResumeMatchOverrideEntry>,
+  key: string,
+  term: string,
+  aliases: Iterable<string>,
   resumeText: string,
 ): ResumeMatchOverride | undefined {
-  if (!entry || !resumeText.trim()) return undefined;
-  if (!entry.phrase || !entry.phrase.trim()) return undefined;
-  return isPhrasePresentInResume(entry.phrase, resumeText) ? entry.decision : undefined;
+  if (!resumeText.trim()) return undefined;
+
+  const candidates: Array<ResumeMatchOverrideEntry | undefined> = [
+    overrides[key],
+    overrides[normalizeText(term)],
+  ];
+  for (const alias of aliases) {
+    candidates.push(overrides[normalizeText(alias)]);
+    candidates.push(overrides[canonicalizeTermKey(alias)]);
+  }
+
+  for (const entry of candidates) {
+    if (!entry || !entry.phrase || !entry.phrase.trim()) continue;
+    if (isPhrasePresentInResume(entry.phrase, resumeText)) {
+      return entry.decision;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -419,8 +566,7 @@ export function computeAnalytics(
           continue;
         }
         const existing = perVacancy.get(resolved.key);
-        const isCanonical = normalizeText(resolved.display) !== normalizeText(atomic) ||
-          synonymGroups.some((g) => normalizeText(g.canonical) === resolved.key);
+        const isCanonical = resolved.isCanonical;
         if (!existing) {
           perVacancy.set(resolved.key, {
             display: resolved.display,
@@ -431,6 +577,10 @@ export function computeAnalytics(
           });
         } else {
           existing.rawTerms.add(atomic.trim());
+          if (isCanonical && !existing.isCanonical) {
+            existing.display = resolved.display;
+            existing.isCanonical = true;
+          }
           if (existing.level === 'plus' && rawItem.level === 'required') {
             existing.level = 'required';
           }
@@ -445,15 +595,12 @@ export function computeAnalytics(
         continue;
       }
       if (!perVacancy.has(resolved.key)) {
-        const isCanonical =
-          normalizeText(resolved.display) !== normalizeText(atsItem.term) ||
-          synonymGroups.some((g) => normalizeText(g.canonical) === resolved.key);
         perVacancy.set(resolved.key, {
           display: resolved.display,
           rawTerms: new Set([atsItem.term]),
           group: atsItem.group,
           level: atsItem.level,
-          isCanonical,
+          isCanonical: resolved.isCanonical,
         });
       }
     }
@@ -502,7 +649,9 @@ export function computeAnalytics(
       });
 
       const match = matchTermInResume(term, resumeText, synonymGroups);
-      const override = hasResume ? resolveActiveOverride(resumeMatchOverrides[key], resumeText) : undefined;
+      const override = hasResume
+        ? resolveActiveOverride(resumeMatchOverrides, key, term, acc.aliases, resumeText)
+        : undefined;
       const effectiveStatus: ResumeMatchStatus = override ?? match.status;
       return {
         key,
@@ -549,7 +698,7 @@ export function computeAnalytics(
       if (!resolved.key || stopSet.has(resolved.key) || stopSet.has(normalizeText(clean))) {
         continue;
       }
-      const isCanonical = synonymGroups.some((g) => normalizeText(g.canonical) === resolved.key);
+      const isCanonical = resolved.isCanonical;
       const entry = seenTagsInVacancy.get(resolved.key);
       if (!entry) {
         seenTagsInVacancy.set(resolved.key, {
@@ -559,6 +708,10 @@ export function computeAnalytics(
         });
       } else {
         entry.raw.add(clean);
+        if (isCanonical && !entry.isCanonical) {
+          entry.display = resolved.display;
+          entry.isCanonical = true;
+        }
       }
     }
 
@@ -587,7 +740,9 @@ export function computeAnalytics(
     .map(([key, acc]) => {
       const tag = acc.canonicalHint ?? pickDisplayLabel(acc.displayCounts, key);
       const match = matchTermInResume(tag, resumeText, synonymGroups);
-      const override = hasResume ? resolveActiveOverride(resumeMatchOverrides[key], resumeText) : undefined;
+      const override = hasResume
+        ? resolveActiveOverride(resumeMatchOverrides, key, tag, acc.aliases, resumeText)
+        : undefined;
       const effectiveStatus: ResumeMatchStatus = override ?? match.status;
       return {
         key,

@@ -402,25 +402,70 @@ export function matchSingleTermInText(
   return { matched: false, tier: 'none', index: -1, length: 0 };
 }
 
+const BUILTIN_RESUME_SYNONYM_SETS: ReadonlyArray<ReadonlyArray<string>> = [
+  ['Код-ревью', 'код ревью', 'ревью', 'ревью кода', 'проведение код-ревью', 'Code Review', 'Code-Review'],
+];
+
 /**
- * Collects all candidate forms for a term from configured synonym groups.
+ * Collects all candidate forms for a term from configured synonym groups,
+ * plus automatic spelling variants (.js <-> JS, hyphen <-> space, built-in code review forms).
  */
 export function expandTermWithSynonyms(term: string, synonymGroups: SynonymGroup[]): string[] {
   const normTerm = normalizeText(term);
   const forms = new Map<string, string>();
-  forms.set(normTerm, term.trim());
+  const addForm = (value: string) => {
+    const trimmed = value.trim();
+    const nv = normalizeText(trimmed);
+    if (nv && !forms.has(nv)) {
+      forms.set(nv, trimmed);
+    }
+  };
+
+  addForm(term);
+
+  // Built-in synonym clusters (works even if saved workspace has older synonymGroups)
+  for (const cluster of BUILTIN_RESUME_SYNONYM_SETS) {
+    const normCluster = cluster.map((item) => normalizeText(item));
+    if (normCluster.includes(normTerm)) {
+      for (const item of cluster) addForm(item);
+    }
+  }
+
+  // Configured synonym groups (match exact or .js/JS spelling equivalent)
+  const jsDotKey = (s: string) =>
+    s.replace(/(?<![a-z0-9])([a-z][a-z0-9]{1,})[.\-\s]js(?![a-z0-9])/gi, '$1js');
+  const normTermJsKey = jsDotKey(normTerm);
 
   for (const group of synonymGroups) {
     const normCanonical = normalizeText(group.canonical);
     const normAliases = group.aliases.map((a) => normalizeText(a));
-    if (normTerm === normCanonical || normAliases.includes(normTerm)) {
-      forms.set(normCanonical, group.canonical.trim());
+    const matchedGroup =
+      normTerm === normCanonical ||
+      normAliases.includes(normTerm) ||
+      normTermJsKey === jsDotKey(normCanonical) ||
+      normAliases.some((a) => jsDotKey(a) === normTermJsKey);
+    if (matchedGroup) {
+      addForm(group.canonical);
       for (const alias of group.aliases) {
-        const na = normalizeText(alias);
-        if (na) {
-          forms.set(na, alias.trim());
-        }
+        addForm(alias);
       }
+    }
+  }
+
+  // Expand spelling variants (.js <-> JS, hyphen <-> space between letters) for every collected form
+  for (const existing of Array.from(forms.values())) {
+    const dotJsMatch = existing.match(/^([a-z][a-z0-9]{1,})\.js$/i);
+    if (dotJsMatch) {
+      addForm(`${dotJsMatch[1]}JS`);
+    } else {
+      const compactJsMatch = existing.match(/^([a-z][a-z0-9]{1,})js$/i);
+      if (compactJsMatch && compactJsMatch[1].toLowerCase() !== 'java') {
+        addForm(`${compactJsMatch[1]}.js`);
+      }
+    }
+
+    if (/[\p{L}]-[\p{L}]/u.test(existing)) {
+      addForm(existing.replace(/(?<=[\p{L}])-(?=[\p{L}])/gu, ' '));
     }
   }
 

@@ -217,6 +217,21 @@ export const DEFAULT_SYNONYM_GROUPS: SynonymGroup[] = [
     aliases: ['NextJS', 'Next'],
   },
   {
+    id: 'syn-nest',
+    canonical: 'Nest.js',
+    aliases: ['NestJS', 'Nest'],
+  },
+  {
+    id: 'syn-express',
+    canonical: 'Express.js',
+    aliases: ['ExpressJS'],
+  },
+  {
+    id: 'syn-nuxt',
+    canonical: 'Nuxt.js',
+    aliases: ['NuxtJS'],
+  },
+  {
     id: 'syn-golang',
     canonical: 'Go',
     aliases: ['Golang'],
@@ -224,6 +239,6 @@ export const DEFAULT_SYNONYM_GROUPS: SynonymGroup[] = [
   {
     id: 'syn-code-review',
     canonical: 'Код-ревью',
-    aliases: ['Code Review', 'проведение код-ревью', 'ревью кода'],
+    aliases: ['Code Review', 'Code-Review', 'проведение код-ревью', 'ревью кода', 'код ревью', 'ревью'],
   },
 ];

@@ -367,7 +367,8 @@ export function TwoColumnTableView({
                 Столбец 2 · Теги ключевых навыков hh.ru
               </h2>
               <p className="mt-0.5 text-xs text-slate-500 tabular-nums">
-                Показано {filteredHhTags.length} из {analytics.hhTags.length} · база: {analytics.totalVacancies} вак.
+                Показано {filteredHhTags.length} из {analytics.hhTags.length} · с тегами на hh:{' '}
+                {analytics.vacanciesWithTags} из {analytics.totalVacancies} вак.
               </p>
             </div>
           </div>

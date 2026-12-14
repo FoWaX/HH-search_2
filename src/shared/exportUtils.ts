@@ -229,7 +229,15 @@ export function buildExcelWorkbookBytes(params: {
       v.source,
       v.analysisStatus === 'done' ? 'Готово' : v.analysisStatus === 'failed' ? 'Ошибка' : 'Ожидает',
       sanitizeSpreadsheetCell(v.analysisError ?? ''),
-      sanitizeSpreadsheetCell(v.keySkills.join('; ')),
+      sanitizeSpreadsheetCell(
+        v.keySkills.length > 0
+          ? v.keySkills.join('; ')
+          : v.keySkillsStatus === 'parse_unconfirmed'
+            ? 'не прочитались'
+            : v.source === 'manual'
+              ? ''
+              : 'тегов нет на hh',
+      ),
       sanitizeSpreadsheetCell(v.url ?? ''),
     ]),
   ];

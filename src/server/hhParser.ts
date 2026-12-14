@@ -340,6 +340,24 @@ export function parseHhVacancyHtml(
 
   let stateVac: Record<string, unknown> | null = null;
   let legacyStateSkills: unknown[] = [];
+  let hasConfirmedKeySkillsArray = false;
+
+  const collectNestedStateSkills = (node: unknown, depth: number) => {
+    if (!node || typeof node !== 'object' || depth > 5) return;
+    if (Array.isArray(node)) {
+      for (const item of node) collectNestedStateSkills(item, depth + 1);
+      return;
+    }
+    const rec = node as Record<string, unknown>;
+    for (const [k, v] of Object.entries(rec)) {
+      if ((k === 'keySkills' || k === 'key_skills' || k === 'keySkill') && Array.isArray(v)) {
+        hasConfirmedKeySkillsArray = true;
+        for (const item of v) legacyStateSkills.push(item);
+      } else if (v && typeof v === 'object') {
+        collectNestedStateSkills(v, depth + 1);
+      }
+    }
+  };
 
   const initialStateRaw =
     $('template#HH-Lux-InitialState').text() || $('script#HH-Lux-InitialState').text() || '';
@@ -350,10 +368,17 @@ export function parseHhVacancyHtml(
       const vacancyFull = vacancyView?.vacancyFull as Record<string, unknown> | undefined;
       if (vacancyFull?.vacancy && typeof vacancyFull.vacancy === 'object') {
         stateVac = vacancyFull.vacancy as Record<string, unknown>;
+        if (Array.isArray(stateVac.keySkills)) {
+          hasConfirmedKeySkillsArray = true;
+        }
       }
       const legacyKs = (vacancyView?.keySkills as Record<string, unknown> | undefined)?.keySkill;
       if (Array.isArray(legacyKs)) {
-        legacyStateSkills = legacyKs;
+        hasConfirmedKeySkillsArray = true;
+        legacyStateSkills = [...legacyKs];
+      }
+      if (vacancyView) {
+        collectNestedStateSkills(vacancyView, 0);
       }
     } catch {
       // Ignore non-JSON state
@@ -425,11 +450,30 @@ export function parseHhVacancyHtml(
   }
   for (const s of legacyStateSkills) addSkill(s);
 
-  $('[data-qa="skills-element"], [data-qa="bloko-tag__text"], .bloko-tag__section_text').each(
-    (_, el) => {
+  // Support both current hh.ru Magritte DOM (<ul class="vacancy-skill-list--..."><li data-qa="skills-element"><div class="magritte-tag__label___...">)
+  // and legacy Bloko tag markup
+  $('[data-qa="skills-element"], ul[class*="vacancy-skill-list"] li').each((_, el) => {
+    const labels = $(el).find('[class*="magritte-tag__label"]');
+    if (labels.length > 0) {
+      labels.each((__, lbl) => {
+        addSkill($(lbl).text());
+      });
+    } else {
       addSkill($(el).text());
-    },
-  );
+    }
+  });
+
+  $('[data-qa="bloko-tag__text"], .bloko-tag__section_text').each((_, el) => {
+    addSkill($(el).text());
+  });
+
+  const keySkills = Array.from(skillSet);
+  const keySkillsStatus: Vacancy['keySkillsStatus'] =
+    keySkills.length > 0
+      ? 'found'
+      : hasConfirmedKeySkillsArray || stateVac !== null || descriptionEl.length > 0
+        ? 'empty_on_hh'
+        : 'parse_unconfirmed';
 
   // Extract inline similar vacancy IDs if present in page DOM
   const similarIds = new Set<string>();
@@ -451,7 +495,8 @@ export function parseHhVacancyHtml(
     experience,
     salary,
     description,
-    keySkills: Array.from(skillSet),
+    keySkills,
+    keySkillsStatus,
     source,
     collectedAt: new Date().toISOString(),
     analysisStatus: 'pending',
@@ -521,6 +566,7 @@ export function parseHhApiVacancyJson(
     salary,
     description,
     keySkills,
+    keySkillsStatus: keySkills.length > 0 ? 'found' : 'empty_on_hh',
     source,
     collectedAt: new Date().toISOString(),
     analysisStatus: 'pending',

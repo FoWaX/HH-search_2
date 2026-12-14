@@ -186,3 +186,59 @@ test('parseHhSearchHtml prioritizes SERP vacancy cards over sidebar/promo links'
   `;
   assert.deepEqual(parseHhSearchHtml(searchHtml), ['12345678', '87654321']);
 });
+
+test('parseHhVacancyHtml extracts all skills from hh.ru Magritte vacancy-skill-list DOM and sets keySkillsStatus', () => {
+  const skills = [
+    'REST API', 'Python', 'event-driven', 'RabbitMQ', 'PostgreSQL',
+    'Redis', 'FastAPI', 'Docker', 'Git', 'OpenCV', 'ONVIF',
+  ];
+  const magritteHtml = `
+    <html>
+      <body>
+        <h1 data-qa="vacancy-title">Middle Backend-разработчик (Python, FastAPI)</h1>
+        <div data-qa="vacancy-description"><p>Разработка backend-сервисов на Python и FastAPI.</p></div>
+        <ul class="vacancy-skill-list--JsTYRZ5o6dsoavK7">
+          ${skills
+            .map(
+              (s) => `
+            <li class="vacancy-skill-list-item--PumrWcVEn0Syd8vd" data-qa="skills-element">
+              <div class="magritte-tag___WdGXk_5-5-4_xhh">
+                <div class="magritte-tag__label___YHV-o_5-5-4_xhh">${s}</div>
+              </div>
+            </li>`,
+            )
+            .join('')}
+        </ul>
+      </body>
+    </html>
+  `;
+
+  const parsed = parseHhVacancyHtml(magritteHtml, '140112635', 'https://hh.ru/vacancy/140112635', 'hh_search');
+  assert.ok(parsed);
+  assert.deepEqual(parsed.vacancy.keySkills, skills);
+  assert.equal(parsed.vacancy.keySkillsStatus, 'found');
+
+  // Vacancy with explicitly empty keySkills array in HH-Lux-InitialState -> keySkillsStatus === 'empty_on_hh'
+  const emptyStateHtml = `
+    <html>
+      <body>
+        <template id="HH-Lux-InitialState">${JSON.stringify({
+          vacancyView: {
+            vacancyFull: {
+              vacancy: {
+                name: 'Python-разработчик',
+                description: '<p>Описание без тегов.</p>',
+                keySkills: [],
+              },
+            },
+          },
+        })}</template>
+      </body>
+    </html>
+  `;
+  const emptyParsed = parseHhVacancyHtml(emptyStateHtml, '140462449', 'https://hh.ru/vacancy/140462449', 'hh_search');
+  assert.ok(emptyParsed);
+  assert.deepEqual(emptyParsed.vacancy.keySkills, []);
+  assert.equal(emptyParsed.vacancy.keySkillsStatus, 'empty_on_hh');
+});
+

@@ -124,4 +124,14 @@ test('3-status resume matching: present vs similar (shared Russian root) vs abse
   assert.equal(matchTermInResume('Node.js', contactOnlyResume).status, 'present');
 });
 
+test('Matches .js/JS framework spelling variants and Код-ревью/ревью automatically in resume', () => {
+  assert.equal(matchTermInResume('Nest.js', 'Писал микросервисы на NestJS и PostgreSQL.').status, 'present');
+  assert.equal(matchTermInResume('NestJS', 'Бэкенд на Nest.js и TypeScript.').status, 'present');
+  assert.equal(matchTermInResume('Код-ревью', 'Проводил регулярное ревью в команде.').status, 'present');
+  assert.equal(matchTermInResume('ревью', 'Опыт проведения код-ревью и менторства.').status, 'present');
+  // Strict non-regression: Java must still NOT match JavaScript
+  assert.equal(matchTermInResume('Java', 'Разработка на JavaScript и NestJS.').status, 'absent');
+});
+
+
 
