@@ -132,3 +132,58 @@ test('saveWorkspace and loadWorkspace persist phrase-bound resumeMatchOverrides 
   }
 });
 
+test('getGeminiUsageSnapshot initializes all 5 models (including Groq defaults) when upgrading from legacy 2-model usage file', () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vr-legacy-usage-'));
+  try {
+    const usagePath = path.join(tempDir, 'gemini-usage.json');
+    const now = new Date('2026-01-15T12:00:00.000Z');
+    const ptDate = getCurrentPacificDateString(now);
+
+    fs.writeFileSync(
+      usagePath,
+      JSON.stringify({
+        usageDateUtc: ptDate,
+        models: {
+          'gemini-4-hydrogen': {
+            requestsToday: 4,
+            tokensToday: 1200,
+            dailyLimit: 20,
+            recentRequestTimestamps: [],
+            lastStatus: 'ok',
+          },
+          'gemini-3.5-flash-lite': {
+            requestsToday: 1,
+            tokensToday: 200,
+            dailyLimit: 20,
+            recentRequestTimestamps: [],
+            lastStatus: 'ok',
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const snapshot = getGeminiUsageSnapshot(now, usagePath);
+    assert.equal(snapshot.models['gemini-4-hydrogen'].requestsToday, 4);
+    assert.equal(snapshot.models['gemini-4-hydrogen'].provider, 'gemini');
+    assert.equal(snapshot.models['openai/gpt-oss-120b'].provider, 'groq');
+    assert.equal(snapshot.models['openai/gpt-oss-120b'].dailyLimit, 100);
+    assert.equal(snapshot.models['openai/gpt-oss-120b'].remainingEstimate, 100);
+    assert.equal(snapshot.models['qwen/qwen3.8-27b'].provider, 'groq');
+    assert.equal(snapshot.models['openai/gpt-oss-20b'].provider, 'groq');
+
+    const afterGroqCall = recordGeminiCallOutcome({
+      model: 'openai/gpt-oss-120b',
+      status: 'ok',
+      tokensUsed: 650,
+      consumeRequest: true,
+      now,
+      usageFilePath: usagePath,
+    });
+    assert.equal(afterGroqCall.models['openai/gpt-oss-120b'].requestsToday, 1);
+    assert.equal(afterGroqCall.models['openai/gpt-oss-120b'].tokensToday, 650);
+    assert.equal(afterGroqCall.models['openai/gpt-oss-120b'].remainingEstimate, 99);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});

@@ -1,6 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_STOP_WORDS, DEFAULT_SYNONYM_GROUPS } from '../shared/constants';
+import {
+  AI_MODEL_OPTIONS,
+  DEFAULT_STOP_WORDS,
+  DEFAULT_SYNONYM_GROUPS,
+  getProviderForModel,
+} from '../shared/constants';
 import { cleanResumePhrase, isPhrasePresentInResume } from '../shared/matcher';
 import type {
   AllowedGeminiModel,
@@ -19,15 +24,11 @@ const WORKSPACE_FILE = path.resolve(DATA_DIR, 'workspace.json');
 const AI_CACHE_FILE = path.resolve(DATA_DIR, 'ai-cache.json');
 const GEMINI_USAGE_FILE = path.resolve(DATA_DIR, 'gemini-usage.json');
 
-const TRACKED_MODELS: ReadonlyArray<AllowedGeminiModel> = [
-  'gemini-4-hydrogen',
-  'gemini-3.5-flash-lite',
-];
+const TRACKED_MODELS: ReadonlyArray<AllowedGeminiModel> = AI_MODEL_OPTIONS.map((m) => m.id);
 
-export const DEFAULT_DAILY_LIMITS: Record<AllowedGeminiModel, number> = {
-  'gemini-4-hydrogen': 20,
-  'gemini-3.5-flash-lite': 20,
-};
+export const DEFAULT_DAILY_LIMITS: Record<AllowedGeminiModel, number> = Object.fromEntries(
+  AI_MODEL_OPTIONS.map((m) => [m.id, m.defaultDailyLimit]),
+) as Record<AllowedGeminiModel, number>;
 
 interface AiCacheEntry {
   model: string;
@@ -375,6 +376,7 @@ function toPublicModelUsage(
 
   return {
     model,
+    provider: getProviderForModel(model),
     requestsToday: stored.requestsToday,
     tokensToday: stored.tokensToday,
     requestsLastMinute: recentCount,
@@ -393,16 +395,13 @@ export function getGeminiUsageSnapshot(
 ): GeminiUsageSnapshot {
   const stored = loadStoredGeminiUsage(now, usageFilePath);
   const nowMs = now.getTime();
+  const models = {} as Record<AllowedGeminiModel, GeminiModelUsageState>;
+  for (const model of TRACKED_MODELS) {
+    models[model] = toPublicModelUsage(model, stored.models[model], nowMs);
+  }
   return {
     usageDateUtc: stored.usageDateUtc,
-    models: {
-      'gemini-4-hydrogen': toPublicModelUsage('gemini-4-hydrogen', stored.models['gemini-4-hydrogen'], nowMs),
-      'gemini-3.5-flash-lite': toPublicModelUsage(
-        'gemini-3.5-flash-lite',
-        stored.models['gemini-3.5-flash-lite'],
-        nowMs,
-      ),
-    },
+    models,
   };
 }
 

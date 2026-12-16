@@ -7,6 +7,8 @@ import {
   MAX_BATCH_CHARS,
   MAX_BATCH_ITEMS,
   MAX_DESCRIPTION_CHARS,
+  MAX_GROQ_BATCH_CHARS,
+  getProviderForModel,
 } from '../shared/constants';
 import { normalizeText } from '../shared/matcher';
 import type {
@@ -19,12 +21,22 @@ import type {
   IncompleteReason,
   Vacancy,
 } from '../shared/types';
+import {
+  GroqApiError,
+  GroqPayloadTooLargeError,
+  analyzeVacancyBatchWithGroq,
+  callGroqChatCompletion,
+  isGroqConfigured,
+} from './groqAnalyzer';
 
 export const PROMPT_VERSION = CURRENT_PROMPT_VERSION;
 export const DEFAULT_GEMINI_MODEL: AllowedGeminiModel = 'gemini-4-hydrogen';
 export const ALLOWED_GEMINI_MODELS: ReadonlyArray<AllowedGeminiModel> = [
   'gemini-4-hydrogen',
   'gemini-3.5-flash-lite',
+  'openai/gpt-oss-120b',
+  'qwen/qwen3.8-27b',
+  'openai/gpt-oss-20b',
 ];
 
 export function prepareDescriptionForPrompt(description: string): {
@@ -69,13 +81,24 @@ export function isTruncatedJsonError(err: unknown): boolean {
 }
 
 export function resolveGeminiModel(requested?: string): AllowedGeminiModel {
-  if (requested === 'gemini-3.5-flash-lite') return 'gemini-3.5-flash-lite';
+  if (
+    requested === 'gemini-3.5-flash-lite' ||
+    requested === 'openai/gpt-oss-120b' ||
+    requested === 'qwen/qwen3.8-27b' ||
+    requested === 'openai/gpt-oss-20b'
+  ) {
+    return requested;
+  }
   return DEFAULT_GEMINI_MODEL;
 }
 
 export function isGeminiConfigured(): boolean {
   const key = process.env.GEMINI_API_KEY?.trim();
   return Boolean(key && key !== 'MY_GEMINI_API_KEY');
+}
+
+export function isModelConfigured(model?: string): boolean {
+  return getProviderForModel(model) === 'groq' ? isGroqConfigured() : isGeminiConfigured();
 }
 
 export function computeDescriptionHash(description: string, model = DEFAULT_GEMINI_MODEL): string {
@@ -138,6 +161,7 @@ interface ParsedGoogleErrorDetails {
 function redactKeyFromText(text: string): string {
   return text
     .replace(/AIza[0-9A-Za-z_-]{15,}/g, '[REDACTED_KEY]')
+    .replace(/gsk_[0-9A-Za-z_-]{15,}/g, '[REDACTED_GROQ_KEY]')
     .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED]');
 }
 
@@ -154,17 +178,19 @@ function extractGoogleErrorDetails(err: unknown): ParsedGoogleErrorDetails {
   const rawClean = redactKeyFromText(rawMessage).trim();
 
   let httpStatus: number | undefined =
-    typeof errObj?.status === 'number'
-      ? errObj.status
-      : typeof errObj?.code === 'number'
-        ? errObj.code
-        : undefined;
+    err instanceof GroqApiError
+      ? err.httpStatus
+      : typeof errObj?.status === 'number'
+        ? errObj.status
+        : typeof errObj?.code === 'number'
+          ? errObj.code
+          : undefined;
   let apiStatus: string | undefined;
   let apiMessage: string | undefined;
   const quotaIds: string[] = [];
   const quotaMetrics: string[] = [];
   const quotaValues: string[] = [];
-  let retryAfterSec: number | undefined;
+  let retryAfterSec: number | undefined = err instanceof GroqApiError ? err.retryAfterSec : undefined;
 
   // Attempt to parse embedded Google JSON payload: {"error": {...}}
   const jsonStart = rawClean.indexOf('{');
@@ -210,12 +236,12 @@ function extractGoogleErrorDetails(err: unknown): ParsedGoogleErrorDetails {
 
   // Fallback regex extraction when SDK wraps or truncates JSON
   if (!httpStatus) {
-    const codeMatch = rawClean.match(/\b(400|401|403|404|429|500|502|503|504)\b/);
+    const codeMatch = rawClean.match(/\b(400|401|403|404|413|429|500|502|503|504)\b/);
     if (codeMatch) httpStatus = Number(codeMatch[1]);
   }
   if (!retryAfterSec) {
     const retryMatch =
-      rawClean.match(/retry\s+in\s+(\d+(?:\.\d+)?)\s*s/i) ||
+      rawClean.match(/(?:retry|try\s+again)\s+in\s+(\d+(?:\.\d+)?)\s*s/i) ||
       rawClean.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
     if (retryMatch) {
       const val = Number(retryMatch[1]);
@@ -241,7 +267,7 @@ function extractGoogleErrorDetails(err: unknown): ParsedGoogleErrorDetails {
   };
 }
 
-function buildCompactDiagnosticSuffix(parsed: ParsedGoogleErrorDetails): string {
+function buildCompactDiagnosticSuffix(parsed: ParsedGoogleErrorDetails, isGroq = false): string {
   const parts: string[] = [];
   if (parsed.quotaIds.length > 0) {
     parts.push(`квота: ${parsed.quotaIds.join(', ')}`);
@@ -256,16 +282,17 @@ function buildCompactDiagnosticSuffix(parsed: ParsedGoogleErrorDetails): string 
     return ` [${parts.join('; ')}]`;
   }
   const snippet = (parsed.apiMessage || parsed.rawClean).replace(/\s+/g, ' ').trim();
-  if (!snippet || snippet === 'MISSING_API_KEY') return '';
-  return ` [ответ Google: ${snippet.length > 180 ? `${snippet.slice(0, 177)}…` : snippet}]`;
+  if (!snippet || snippet === 'MISSING_API_KEY' || snippet === 'MISSING_GROQ_API_KEY') return '';
+  return ` [ответ ${isGroq ? 'Groq' : 'Google'}: ${snippet.length > 180 ? `${snippet.slice(0, 177)}…` : snippet}]`;
 }
 
 /**
- * Classifies Gemini API errors into accurate Russian messages, health states, and retry guidance.
- * Accurately separates per-minute (RPM/TPM) from per-day (RPD) 429 responses without mislabeling
+ * Classifies Gemini and Groq API errors into accurate Russian messages, health states, and retry guidance.
+ * Accurately separates per-minute (RPM/TPM) from per-day (RPD/TPD) 429 responses without mislabeling
  * generic `free_tier_requests` metrics as daily exhaustion.
  */
 export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
+  const isGroq = err instanceof GroqApiError;
   const parsed = extractGoogleErrorDetails(err);
   const fullText = [
     parsed.rawClean,
@@ -277,7 +304,8 @@ export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
     .join(' ')
     .toLowerCase();
 
-  const detailSuffix = buildCompactDiagnosticSuffix(parsed);
+  const detailSuffix = buildCompactDiagnosticSuffix(parsed, isGroq);
+  const providerWord = isGroq ? 'Groq' : 'Gemini';
 
   if (
     fullText.includes('user location is not supported') ||
@@ -294,20 +322,51 @@ export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
     };
   }
 
+  if (parsed.rawClean === 'MISSING_GROQ_API_KEY') {
+    return {
+      reason: 'missing_api_key',
+      health: 'error',
+      message: 'Ключ GROQ_API_KEY не задан на сервере. Добавьте бесплатный ключ с console.groq.com в панель Secrets (или .env).',
+      rawDetail: parsed.rawClean,
+      retryable: false,
+    };
+  }
+
   if (
     parsed.rawClean === 'MISSING_API_KEY' ||
     parsed.httpStatus === 401 ||
     parsed.httpStatus === 403 ||
     fullText.includes('api_key_invalid') ||
+    fullText.includes('invalid_api_key') ||
     fullText.includes('permission_denied')
   ) {
+    const isGroqKeyErr =
+      isGroq ||
+      fullText.includes('invalid_api_key') ||
+      fullText.includes('groq');
     return {
       reason: 'missing_api_key',
       health: 'error',
-      message: `Ключ GEMINI_API_KEY не задан, недействителен или не имеет доступа к модели.${detailSuffix}`,
+      message: isGroqKeyErr
+        ? `Ключ GROQ_API_KEY недействителен или не имеет доступа к выбранной модели.${detailSuffix}`
+        : `Ключ GEMINI_API_KEY не задан, недействителен или не имеет доступа к модели.${detailSuffix}`,
       rawDetail: parsed.rawClean,
       httpStatus: parsed.httpStatus,
       apiStatus: parsed.apiStatus,
+      retryable: false,
+    };
+  }
+
+  if (parsed.httpStatus === 413 || err instanceof GroqPayloadTooLargeError || fullText.includes('request too large')) {
+    return {
+      reason: 'ai_error',
+      health: 'rate_limited',
+      quotaScope: 'minute',
+      message: `Пакет превысил лимит токенов за один запрос на Groq (413 Request Too Large). Уменьшите размер пакета до 1–2 вакансий.${detailSuffix}`,
+      rawDetail: parsed.rawClean,
+      httpStatus: 413,
+      apiStatus: parsed.apiStatus ?? 'PAYLOAD_TOO_LARGE',
+      retryAfterSec: parsed.retryAfterSec,
       retryable: false,
     };
   }
@@ -316,7 +375,7 @@ export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
     return {
       reason: 'ai_error',
       health: 'error',
-      message: `Выбранная модель Gemini не найдена или недоступна для этого ключа (404).${detailSuffix}`,
+      message: `Выбранная модель ${providerWord} не найдена или недоступна для этого ключа (404).${detailSuffix}`,
       rawDetail: parsed.rawClean,
       httpStatus: 404,
       apiStatus: parsed.apiStatus ?? 'NOT_FOUND',
@@ -338,6 +397,8 @@ export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
       quotaText.includes('perminute') ||
       quotaText.includes('per_minute') ||
       quotaText.includes('per minute') ||
+      quotaText.includes('tokens per minute') ||
+      quotaText.includes('requests per minute') ||
       quotaText.includes('requestsperminute') ||
       quotaText.includes('tokensperminute') ||
       quotaText.includes('inputtokenspermodelperminute') ||
@@ -347,9 +408,11 @@ export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
       quotaText.includes('perday') ||
       quotaText.includes('per_day') ||
       quotaText.includes('per day') ||
+      quotaText.includes('tokens per day') ||
+      quotaText.includes('requests per day') ||
       quotaText.includes('requestsperday') ||
       quotaText.includes('daily') ||
-      /\brpd\b/.test(quotaText);
+      /\brpd\b|\btpd\b/.test(quotaText);
 
     const hasZeroLimit =
       quotaText.includes('limit: 0') ||
@@ -361,7 +424,9 @@ export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
         reason: 'ai_quota',
         health: 'quota_exhausted',
         quotaScope: 'daily',
-        message: `Дневной лимит модели Gemini исчерпан (429 RESOURCE_EXHAUSTED). Сброс дневной квоты Google — в 00:00 PT (11:00 МСК зимой / 10:00 МСК летом). Переключитесь на вторую модель или продолжите позже.${detailSuffix}`,
+        message: isGroq
+          ? `Дневной лимит модели Groq исчерпан (429). Переключитесь на другую модель или другого провайдера.${detailSuffix}`
+          : `Дневной лимит модели Gemini исчерпан (429 RESOURCE_EXHAUSTED). Сброс дневной квоты Google — в 00:00 PT (11:00 МСК зимой / 10:00 МСК летом). Переключитесь на вторую модель или продолжите позже.${detailSuffix}`,
         rawDetail: parsed.rawClean,
         httpStatus: 429,
         apiStatus: parsed.apiStatus ?? 'RESOURCE_EXHAUSTED',
@@ -380,7 +445,7 @@ export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
         reason: 'ai_quota',
         health: 'rate_limited',
         quotaScope: 'minute',
-        message: `Достигнут минутный лимит запросов/токенов Gemini API (429 RESOURCE_EXHAUSTED).${waitHint} и повторите, либо увеличьте паузу между пакетами.${detailSuffix}`,
+        message: `Достигнут минутный лимит запросов/токенов ${providerWord} API (429).${waitHint} и повторите, либо увеличьте паузу между пакетами.${detailSuffix}`,
         rawDetail: parsed.rawClean,
         httpStatus: 429,
         apiStatus: parsed.apiStatus ?? 'RESOURCE_EXHAUSTED',
@@ -390,13 +455,13 @@ export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
       };
     }
 
-    // Ambiguous 429 where Google didn't explicitly state PerDay vs PerMinute:
-    // never falsely declare daily exhaustion; surface exact Google message and allow retry.
+    // Ambiguous 429 where provider didn't explicitly state PerDay vs PerMinute:
+    // never falsely declare daily exhaustion; surface exact message and allow retry.
     return {
       reason: 'ai_quota',
       health: 'rate_limited',
       quotaScope: 'unknown',
-      message: `Превышен лимит Gemini API (429 RESOURCE_EXHAUSTED — Google не уточнил, минутный это или дневной лимит). Подождите 1 минуту и проверьте модель кнопкой «Проверить».${detailSuffix}`,
+      message: `Превышен лимит ${providerWord} API (429 — провайдер не уточнил, минутный это или дневной лимит). Подождите 1 минуту и проверьте модель кнопкой «Проверить».${detailSuffix}`,
       rawDetail: parsed.rawClean,
       httpStatus: 429,
       apiStatus: parsed.apiStatus ?? 'RESOURCE_EXHAUSTED',
@@ -416,7 +481,7 @@ export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
     return {
       reason: 'ai_error',
       health: 'error',
-      message: `Серверы Google для выбранной модели временно перегружены (503 UNAVAILABLE). Это сбой на стороне Google — повторите чуть позже или переключитесь на вторую модель.${detailSuffix}`,
+      message: `Серверы ${isGroq ? 'Groq' : 'Google'} для выбранной модели временно перегружены (503 UNAVAILABLE). Это сбой на стороне провайдера — повторите чуть позже или переключитесь на другую модель.${detailSuffix}`,
       rawDetail: parsed.rawClean,
       httpStatus: 503,
       apiStatus: parsed.apiStatus ?? 'UNAVAILABLE',
@@ -437,7 +502,7 @@ export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
     return {
       reason: 'ai_error',
       health: 'error',
-      message: `Временная ошибка сети или сервера Google Gemini (${parsed.httpStatus ?? 'сеть'}).${detailSuffix}`,
+      message: `Временная ошибка сети или сервера ${isGroq ? 'Groq' : 'Google Gemini'} (${parsed.httpStatus ?? 'сеть'}).${detailSuffix}`,
       rawDetail: parsed.rawClean,
       httpStatus: parsed.httpStatus,
       apiStatus: parsed.apiStatus,
@@ -445,11 +510,27 @@ export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
     };
   }
 
+  if (
+    fullText.includes('json_validate_failed') ||
+    fullText.includes('failed to validate json') ||
+    fullText.includes('failed to generate json')
+  ) {
+    return {
+      reason: 'ai_error',
+      health: 'error',
+      message: `Модель Groq не смогла сформировать валидный JSON (400 json_validate_failed). Поставьте «В пакете: 1 вак.» или переключитесь на qwen/qwen3.8-27b.${detailSuffix}`,
+      rawDetail: parsed.rawClean,
+      httpStatus: 400,
+      apiStatus: parsed.apiStatus ?? 'json_validate_failed',
+      retryable: false,
+    };
+  }
+
   if (parsed.httpStatus === 400 || fullText.includes('invalid_argument')) {
     return {
       reason: 'ai_error',
       health: 'error',
-      message: `Некорректный запрос к Gemini API (400 INVALID_ARGUMENT).${detailSuffix}`,
+      message: `Некорректный запрос к ${providerWord} API (400 INVALID_ARGUMENT).${detailSuffix}`,
       rawDetail: parsed.rawClean,
       httpStatus: 400,
       apiStatus: parsed.apiStatus ?? 'INVALID_ARGUMENT',
@@ -460,7 +541,7 @@ export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
   return {
     reason: 'ai_error',
     health: 'error',
-    message: `Ошибка разбора через Gemini API.${detailSuffix}`,
+    message: `Ошибка разбора через ${providerWord} API.${detailSuffix}`,
     rawDetail: parsed.rawClean,
     httpStatus: parsed.httpStatus,
     apiStatus: parsed.apiStatus,
@@ -532,7 +613,9 @@ export function estimateAnalysisForVacancies(params: {
     }
   }
 
-  const batches = buildAnalysisBatches(uncached, boundedBatchSize, MAX_BATCH_CHARS);
+  const maxBatchCharsForModel =
+    getProviderForModel(model) === 'groq' ? MAX_GROQ_BATCH_CHARS : MAX_BATCH_CHARS;
+  const batches = buildAnalysisBatches(uncached, boundedBatchSize, maxBatchCharsForModel);
   const requiredRequests = batches.length;
 
   // Approximate token count for Russian/technical text (~3.2 chars/token + ~550 system prompt tokens per batch)
@@ -562,6 +645,7 @@ export function estimateAnalysisForVacancies(params: {
 
   return {
     model,
+    provider: getProviderForModel(model),
     batchSize: boundedBatchSize,
     totalTarget: cachedCount + uncached.length,
     cachedCount,
@@ -594,6 +678,47 @@ export async function probeGeminiModel(model: AllowedGeminiModel): Promise<{
   totalTokens: number;
   consumeRequest: boolean;
 }> {
+  if (getProviderForModel(model) === 'groq') {
+    if (!isGroqConfigured()) {
+      return {
+        ok: false,
+        health: 'error',
+        message: 'Переменная GROQ_API_KEY не задана на сервере.',
+        totalTokens: 0,
+        consumeRequest: false,
+      };
+    }
+    try {
+      const res = await callGroqChatCompletion({
+        model,
+        messages: [{ role: 'user', content: 'Ответь ровно одним словом: ОК' }],
+        maxCompletionTokens: 24,
+      });
+      return {
+        ok: true,
+        health: 'ok',
+        message: `Модель Groq (${model}) отвечает и доступна для разбора (использован 1 короткий проверочный запрос).`,
+        totalTokens: res.totalTokens,
+        consumeRequest: true,
+      };
+    } catch (err) {
+      const classified = classifyGeminiError(err);
+      return {
+        ok: false,
+        health: classified.health,
+        quotaScope: classified.quotaScope,
+        message: classified.message,
+        rawDetail: classified.rawDetail,
+        httpStatus: classified.httpStatus,
+        apiStatus: classified.apiStatus,
+        quotaIds: classified.quotaIds,
+        retryAfterSec: classified.retryAfterSec,
+        totalTokens: 0,
+        consumeRequest: classified.reason !== 'missing_api_key',
+      };
+    }
+  }
+
   if (!isGeminiConfigured()) {
     return {
       ok: false,
@@ -641,13 +766,37 @@ export async function probeGeminiModel(model: AllowedGeminiModel): Promise<{
   }
 }
 
+export const EXTRACTION_SYSTEM_INSTRUCTION = `Ты — аналитик рынка труда в России. Извлеки ВСЕ ключевые требования, технологии, задачи, предметную область и личные качества из каждого описания вакансии.
+
+Строгие правила:
+1. В поле "term" указывай СТРОГО ОДНО ключевое слово или одну короткую фразу (1–4 слова). НИКОГДА не склеивай несколько навыков через запятую или слэш в одном элементе (вместо "Docker, Kubernetes" верни два отдельных элемента; допустимы только неделимые термины вроде "CI/CD", "UI/UX", "TCP/IP").
+2. Сохраняй точные названия технологий (Java, JavaScript, TypeScript, C#, C++, PostgreSQL, React и т.д.). Не сокращай "JavaScript" до "Java".
+3. Каждому элементу назначь ровно одну группу "group":
+   - "technologies": языки программирования, фреймворки, библиотеки, БД, брокеры, инструменты, протоколы, методологии разработки.
+   - "tasks": конкретные обязанности, процессы, зоны ответственности (например: "Код-ревью", "Оптимизация производительности", "Написание unit-тестов", "Проектирование архитектуры").
+   - "domain": предметная область, индустрия, тип продукта (например: "Финтех", "E-commerce", "B2B SaaS", "Высоконагруженные системы", "Логистика").
+   - "soft_skills": личные качества и навыки взаимодействия (например: "Самостоятельность", "Работа в команде", "Менторство", "Системное мышление").
+4. Каждому элементу назначь уровень "level":
+   - "required": обязательное требование или основная задача.
+   - "plus": указано как "будет плюсом", "желательно", "преимущество", "приветствуется".
+5. ДОПОЛНЕНИЕ ДЛЯ ATS-ФИЛЬТРОВ И РЕЗЮМЕ (не убирай обычные термины из п.1–4, а дополни их): обязательно извлекай также короткие рабочие и разговорные ключевики (1–2 слова), метрики и живые формулировки, реально встречающиеся в тексте вакансии, по которым резюме проверяют HR и нейросети (например: "метрики", "аналитика", "гипотезы", "показатели", "инциденты", "релизы", "деплой", "мониторинг", "логи", "бэкапы", "прод", "легаси", "техдолг", "фичи", "багфиксинг", "дежурства", "соцсети", "KPI", "SLA", "ROI"). Общие слова вроде "поддержка", "анализ", "нагрузка", "безопасность", "оптимизация" добавляй ТОЛЬКО вместе с объектом (например: "поддержка пользователей", "анализ логов", "оптимизация запросов", "безопасность данных", "высокая нагрузка"), а не отдельным словом. Не выдумывай слова, которых нет в описании.
+6. Верни JSON с результатом для каждого переданного vacancyId.`;
+
 /**
- * Extracts structured atomic keywords for a batch of vacancies in a single Gemini API call.
+ * Extracts structured atomic keywords for a batch of vacancies in a single AI API call (Gemini or Groq).
  */
 export async function analyzeVacancyBatch(
   vacancies: Vacancy[],
-  model = DEFAULT_GEMINI_MODEL,
+  model: AllowedGeminiModel = DEFAULT_GEMINI_MODEL,
 ): Promise<BatchExtractionResult> {
+  if (getProviderForModel(model) === 'groq') {
+    return analyzeVacancyBatchWithGroq({
+      vacancies,
+      model,
+      systemInstruction: EXTRACTION_SYSTEM_INSTRUCTION,
+    });
+  }
+
   const ai = getGeminiClient();
 
   const payloadText = vacancies
@@ -662,21 +811,7 @@ export async function analyzeVacancyBatch(
     })
     .join('\n\n');
 
-  const systemInstruction = `Ты — аналитик рынка труда в России. Извлеки ВСЕ ключевые требования, технологии, задачи, предметную область и личные качества из каждого описания вакансии.
-
-Строгие правила:
-1. В поле "term" указывай СТРОГО ОДНО ключевое слово или одну короткую фразу (1–4 слова). НИКОГДА не склеивай несколько навыков через запятую или слэш в одном элементе (вместо "Docker, Kubernetes" верни два отдельных элемента; допустимы только неделимые термины вроде "CI/CD", "UI/UX", "TCP/IP").
-2. Сохраняй точные названия технологий (Java, JavaScript, TypeScript, C#, C++, PostgreSQL, React и т.д.). Не сокращай "JavaScript" до "Java".
-3. Каждому элементу назначь ровно одну группу "group":
-   - "technologies": языки программирования, фреймворки, библиотеки, БД, брокеры, инструменты, протоколы, методологии разработки.
-   - "tasks": конкретные обязанности, процессы, зоны ответственности (например: "Код-ревью", "Оптимизация производительности", "Написание unit-тестов", "Проектирование архитектуры").
-   - "domain": предметная область, индустрия, тип продукта (например: "Финтех", "E-commerce", "B2B SaaS", "Высоконагруженные системы", "Логистика").
-   - "soft_skills": личные качества и навыки взаимодействия (например: "Самостоятельность", "Работа в команде", "Менторство", "Системное мышление").
-4. Каждому элементу назначь уровень "level":
-   - "required": обязательное требование или основная задача.
-   - "plus": указано как "будет плюсом", "желательно", "преимущество", "приветствуется".
-5. ДОПОЛНЕНИЕ ДЛЯ ATS-ФИЛЬТРОВ И РЕЗЮМЕ (не убирай обычные термины из п.1–4, а дополни их): обязательно извлекай также короткие рабочие и разговорные ключевики (1–2 слова), метрики и живые формулировки, реально встречающиеся в тексте вакансии, по которым резюме проверяют HR и нейросети (например: "метрики", "аналитика", "гипотезы", "показатели", "инциденты", "релизы", "деплой", "мониторинг", "логи", "бэкапы", "прод", "легаси", "техдолг", "фичи", "багфиксинг", "дежурства", "соцсети", "KPI", "SLA", "ROI"). Общие слова вроде "поддержка", "анализ", "нагрузка", "безопасность", "оптимизация" добавляй ТОЛЬКО вместе с объектом (например: "поддержка пользователей", "анализ логов", "оптимизация запросов", "безопасность данных", "высокая нагрузка"), а не отдельным словом. Не выдумывай слова, которых нет в описании.
-6. Верни JSON-массив, содержащий результат для каждого переданного vacancyId.`;
+  const systemInstruction = EXTRACTION_SYSTEM_INSTRUCTION;
 
   const response = await ai.models.generateContent({
     model,
@@ -799,7 +934,9 @@ export async function executeBatchWithSplitRecovery(params: {
     const res = await runBatch(batch);
     return { ...res, splitCount: 0, failedVacancyErrors: new Map() };
   } catch (err) {
-    if (batch.length > 1 && isTruncatedJsonError(err)) {
+    const shouldSplitBatch =
+      batch.length > 1 && (isTruncatedJsonError(err) || err instanceof GroqPayloadTooLargeError);
+    if (shouldSplitBatch) {
       const mid = Math.ceil(batch.length / 2);
       const left = batch.slice(0, mid);
       const right = batch.slice(mid);

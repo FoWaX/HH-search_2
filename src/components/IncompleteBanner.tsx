@@ -115,7 +115,7 @@ export function IncompleteBanner({
 
   if (truncatedDescriptionCount > 0) {
     warnings.push(
-      `У ${truncatedDescriptionCount} вакансий описание длиннее ${MAX_DESCRIPTION_CHARS.toLocaleString('ru-RU')} символов — при отправке в Gemini оно обрезается до этого лимита.`,
+      `У ${truncatedDescriptionCount} вакансий описание длиннее ${MAX_DESCRIPTION_CHARS.toLocaleString('ru-RU')} символов — при отправке на ИИ-разбор оно обрезается до этого лимита.`,
     );
   }
 

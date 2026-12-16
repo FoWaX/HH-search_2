@@ -1,9 +1,89 @@
-import type { HhAreaNode, KeywordGroup, RequirementLevel, SynonymGroup } from './types';
+import type { AiProvider, AllowedGeminiModel, HhAreaNode, KeywordGroup, RequirementLevel, SynonymGroup } from './types';
 
 export const CURRENT_PROMPT_VERSION = 'v3-ru-atomic-ats-4groups';
 export const MAX_DESCRIPTION_CHARS = 18000;
 export const MAX_BATCH_ITEMS = 12;
 export const MAX_BATCH_CHARS = 55000;
+export const MAX_GROQ_BATCH_CHARS = 9500;
+
+export interface AiModelOption {
+  id: AllowedGeminiModel;
+  provider: AiProvider;
+  label: string;
+  shortLabel: string;
+  subtitle: string;
+  defaultDailyLimit: number;
+  recommendedBatchSize: number;
+  recommendedDelaySec: number;
+}
+
+export const AI_MODEL_OPTIONS: ReadonlyArray<AiModelOption> = [
+  {
+    id: 'gemini-4-hydrogen',
+    provider: 'gemini',
+    label: 'Gemini · gemini-4-hydrogen',
+    shortLabel: 'gemini-4-hydrogen',
+    subtitle: 'Google · основная (точнее разбор)',
+    defaultDailyLimit: 20,
+    recommendedBatchSize: 6,
+    recommendedDelaySec: 4.5,
+  },
+  {
+    id: 'gemini-3.5-flash-lite',
+    provider: 'gemini',
+    label: 'Gemini · gemini-3.5-flash-lite',
+    shortLabel: 'gemini-3.5-flash-lite',
+    subtitle: 'Google · облегчённая (резервная квота)',
+    defaultDailyLimit: 20,
+    recommendedBatchSize: 8,
+    recommendedDelaySec: 4.5,
+  },
+  {
+    id: 'openai/gpt-oss-120b',
+    provider: 'groq',
+    label: 'Groq · openai/gpt-oss-120b',
+    shortLabel: 'openai/gpt-oss-120b',
+    subtitle: 'Groq · 120B (мощная, лимит ~8K ток/мин)',
+    defaultDailyLimit: 100,
+    recommendedBatchSize: 1,
+    recommendedDelaySec: 15,
+  },
+  {
+    id: 'qwen/qwen3.8-27b',
+    provider: 'groq',
+    label: 'Groq · qwen/qwen3.8-27b',
+    shortLabel: 'qwen/qwen3.8-27b',
+    subtitle: 'Groq · Qwen 3.8 27B (сильный русский и JSON)',
+    defaultDailyLimit: 100,
+    recommendedBatchSize: 1,
+    recommendedDelaySec: 15,
+  },
+  {
+    id: 'openai/gpt-oss-20b',
+    provider: 'groq',
+    label: 'Groq · openai/gpt-oss-20b',
+    shortLabel: 'openai/gpt-oss-20b',
+    subtitle: 'Groq · 20B (быстрая, до 1000 ток/с)',
+    defaultDailyLimit: 100,
+    recommendedBatchSize: 2,
+    recommendedDelaySec: 15,
+  },
+];
+
+export function getAiModelOption(model: AllowedGeminiModel): AiModelOption {
+  return AI_MODEL_OPTIONS.find((m) => m.id === model) ?? AI_MODEL_OPTIONS[0];
+}
+
+export function getProviderForModel(model?: string): AiProvider {
+  if (
+    model === 'openai/gpt-oss-120b' ||
+    model === 'qwen/qwen3.8-27b' ||
+    model === 'openai/gpt-oss-20b'
+  ) {
+    return 'groq';
+  }
+  return 'gemini';
+}
 
 export const KEYWORD_GROUP_LABELS: Record<KeywordGroup, string> = {
   technologies: 'Технологии',

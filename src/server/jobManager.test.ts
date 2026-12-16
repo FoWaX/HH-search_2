@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runAnalysis, runCollection } from './jobManager';
-import type { Vacancy, WorkspaceState } from '../shared/types';
+import type { GeminiUsageSnapshot, Vacancy, WorkspaceState } from '../shared/types';
 import { DEFAULT_STOP_WORDS } from '../shared/constants';
 
 function makeVacancy(id: string): Vacancy {
@@ -123,29 +123,12 @@ test('Item 8 & Item 10: runAnalysis stops immediately on first User location is 
       },
       recordOutcome: (params) => {
         recordedOutcomes.push({ status: params.status, consumeRequest: params.consumeRequest });
-        return {
-          usageDateUtc: '2026-01-01',
-          models: {
-            'gemini-4-hydrogen': {
-              model: 'gemini-4-hydrogen',
-              requestsToday: 1,
-              tokensToday: 0,
-              requestsLastMinute: 1,
-              dailyLimit: 20,
-              remainingEstimate: 19,
-              lastStatus: 'error',
-            },
-            'gemini-3.5-flash-lite': {
-              model: 'gemini-3.5-flash-lite',
-              requestsToday: 0,
-              tokensToday: 0,
-              requestsLastMinute: 0,
-              dailyLimit: 20,
-              remainingEstimate: 20,
-              lastStatus: 'unknown',
-            },
-          },
-        };
+        const snap = makeEmptyUsageSnapshot();
+        snap.models['gemini-4-hydrogen'].requestsToday = 1;
+        snap.models['gemini-4-hydrogen'].requestsLastMinute = 1;
+        snap.models['gemini-4-hydrogen'].remainingEstimate = 19;
+        snap.models['gemini-4-hydrogen'].lastStatus = 'error';
+        return snap;
       },
       recordNotice: () => {},
       sleep: async () => true,
@@ -338,29 +321,15 @@ test('runAnalysis persists the successful half of a split batch even when the se
         }
         return { resultsByVacancyId: map, totalTokens: 180 };
       },
-      recordOutcome: () => ({
-        usageDateUtc: '2026-01-01',
-        models: {
-          'gemini-4-hydrogen': {
-            model: 'gemini-4-hydrogen',
-            requestsToday: 2,
-            tokensToday: 180,
-            requestsLastMinute: 2,
-            dailyLimit: 20,
-            remainingEstimate: 18,
-            lastStatus: 'ok',
-          },
-          'gemini-3.5-flash-lite': {
-            model: 'gemini-3.5-flash-lite',
-            requestsToday: 0,
-            tokensToday: 0,
-            requestsLastMinute: 0,
-            dailyLimit: 20,
-            remainingEstimate: 20,
-            lastStatus: 'unknown',
-          },
-        },
-      }),
+      recordOutcome: () => {
+        const snap = makeEmptyUsageSnapshot();
+        snap.models['gemini-4-hydrogen'].requestsToday = 2;
+        snap.models['gemini-4-hydrogen'].tokensToday = 180;
+        snap.models['gemini-4-hydrogen'].requestsLastMinute = 2;
+        snap.models['gemini-4-hydrogen'].remainingEstimate = 18;
+        snap.models['gemini-4-hydrogen'].lastStatus = 'ok';
+        return snap;
+      },
       recordNotice: () => {},
       sleep: async () => true,
     },
@@ -376,12 +345,13 @@ test('runAnalysis persists the successful half of a split batch even when the se
   assert.equal(ws.vacancies.find((v) => v.id === 'v4')?.analysisStatus, 'failed');
 });
 
-function makeEmptyUsageSnapshot() {
+function makeEmptyUsageSnapshot(): GeminiUsageSnapshot {
   return {
     usageDateUtc: '2026-01-01',
     models: {
       'gemini-4-hydrogen': {
         model: 'gemini-4-hydrogen' as const,
+        provider: 'gemini' as const,
         requestsToday: 0,
         tokensToday: 0,
         requestsLastMinute: 0,
@@ -391,11 +361,42 @@ function makeEmptyUsageSnapshot() {
       },
       'gemini-3.5-flash-lite': {
         model: 'gemini-3.5-flash-lite' as const,
+        provider: 'gemini' as const,
         requestsToday: 0,
         tokensToday: 0,
         requestsLastMinute: 0,
         dailyLimit: 20,
         remainingEstimate: 20,
+        lastStatus: 'unknown' as const,
+      },
+      'openai/gpt-oss-120b': {
+        model: 'openai/gpt-oss-120b' as const,
+        provider: 'groq' as const,
+        requestsToday: 0,
+        tokensToday: 0,
+        requestsLastMinute: 0,
+        dailyLimit: 100,
+        remainingEstimate: 100,
+        lastStatus: 'unknown' as const,
+      },
+      'qwen/qwen3.8-27b': {
+        model: 'qwen/qwen3.8-27b' as const,
+        provider: 'groq' as const,
+        requestsToday: 0,
+        tokensToday: 0,
+        requestsLastMinute: 0,
+        dailyLimit: 100,
+        remainingEstimate: 100,
+        lastStatus: 'unknown' as const,
+      },
+      'openai/gpt-oss-20b': {
+        model: 'openai/gpt-oss-20b' as const,
+        provider: 'groq' as const,
+        requestsToday: 0,
+        tokensToday: 0,
+        requestsLastMinute: 0,
+        dailyLimit: 100,
+        remainingEstimate: 100,
         lastStatus: 'unknown' as const,
       },
     },
@@ -584,4 +585,91 @@ test('503 recovers on 3rd attempt after two 30s waits and continues to remaining
   assert.equal(ws.vacancies[1].analysisStatus, 'done');
 });
 
+test('runAnalysis checks GROQ_API_KEY via isConfigured(model) for Groq models and enforces 14000-char Groq batch split', async () => {
+  const wsMissing: WorkspaceState = {
+    vacancies: [makeVacancy('g1'), makeVacancy('g2')],
+    resumeText: '',
+    stopWords: [...DEFAULT_STOP_WORDS],
+    synonymGroups: [],
+    lastCollectionNotice: null,
+    lastAnalysisNotice: null,
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  let checkedModel: string | undefined;
+  let batchCalled = false;
+  const missingResult = await runAnalysis(
+    ['g1', 'g2'],
+    { batchSize: 2, delayMs: 12000, model: 'openai/gpt-oss-120b' },
+    new AbortController().signal,
+    {
+      loadWs: () => wsMissing,
+      saveWs: (next) => next,
+      getCached: () => null,
+      setCached: () => {},
+      isConfigured: (m) => {
+        checkedModel = m;
+        return false;
+      },
+      runBatch: async () => {
+        batchCalled = true;
+        return { resultsByVacancyId: new Map(), totalTokens: 0 };
+      },
+      recordOutcome: () => makeEmptyUsageSnapshot(),
+      recordNotice: () => {},
+      sleep: async () => true,
+    },
+  );
+
+  assert.equal(checkedModel, 'openai/gpt-oss-120b');
+  assert.equal(batchCalled, false);
+  assert.equal(missingResult.stopReason, 'missing_api_key');
+  assert.equal(missingResult.warningMessage?.includes('GROQ_API_KEY'), true);
+
+  // Configured Groq run with 3 vacancies x 4000 chars: even with batchSize=3, 9500-char Groq limit splits into [2, 1]
+  const vA = { ...makeVacancy('ga'), description: 'X'.repeat(4000) };
+  const vB = { ...makeVacancy('gb'), description: 'Y'.repeat(4000) };
+  const vC = { ...makeVacancy('gc'), description: 'Z'.repeat(4000) };
+  const wsGroq: WorkspaceState = {
+    vacancies: [vA, vB, vC],
+    resumeText: '',
+    stopWords: [...DEFAULT_STOP_WORDS],
+    synonymGroups: [],
+    lastCollectionNotice: null,
+    lastAnalysisNotice: null,
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  const sentBatches: Array<{ size: number; model: string }> = [];
+  const groqResult = await runAnalysis(
+    ['ga', 'gb', 'gc'],
+    { batchSize: 3, delayMs: 12000, model: 'qwen/qwen3.8-27b' },
+    new AbortController().signal,
+    {
+      loadWs: () => wsGroq,
+      saveWs: (next) => next,
+      getCached: () => null,
+      setCached: () => {},
+      isConfigured: (m) => m === 'qwen/qwen3.8-27b',
+      runBatch: async (sub, model) => {
+        sentBatches.push({ size: sub.length, model: model ?? '' });
+        const map = new Map();
+        for (const v of sub) {
+          map.set(v.id, [{ term: 'Python', group: 'technologies', level: 'required' }]);
+        }
+        return { resultsByVacancyId: map, totalTokens: 150 };
+      },
+      recordOutcome: () => makeEmptyUsageSnapshot(),
+      recordNotice: () => {},
+      sleep: async () => true,
+    },
+  );
+
+  assert.deepEqual(sentBatches, [
+    { size: 2, model: 'qwen/qwen3.8-27b' },
+    { size: 1, model: 'qwen/qwen3.8-27b' },
+  ]);
+  assert.equal(groqResult.completed, 3);
+  assert.equal(groqResult.failed, 0);
+});
 

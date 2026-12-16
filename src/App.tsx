@@ -89,6 +89,7 @@ export default function App() {
   const [activeJob, setActiveJob] = useState<ActiveJobState | null>(null);
   const [aiCacheCount, setAiCacheCount] = useState(0);
   const [geminiConfigured, setGeminiConfigured] = useState(false);
+  const [groqConfigured, setGroqConfigured] = useState(false);
   const [geminiModel, setGeminiModel] = useState('gemini-4-hydrogen');
   const [geminiUsage, setGeminiUsage] = useState<GeminiUsageSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
@@ -101,6 +102,7 @@ export default function App() {
       setActiveJob(data.activeJob);
       setAiCacheCount(data.aiCacheCount);
       setGeminiConfigured(data.geminiConfigured);
+      setGroqConfigured(Boolean(data.groqConfigured));
       setGeminiModel(data.geminiModel);
       setGeminiUsage(data.geminiUsage);
       setGlobalError(null);
@@ -629,6 +631,7 @@ export default function App() {
                   activeJob={activeJob}
                   aiCacheCount={aiCacheCount}
                   geminiConfigured={geminiConfigured}
+                  groqConfigured={groqConfigured}
                   geminiModel={geminiModel}
                   geminiUsage={geminiUsage}
                   onStartCollect={handleStartCollect}

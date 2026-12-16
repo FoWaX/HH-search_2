@@ -13,12 +13,14 @@ import type {
   Vacancy,
 } from './src/shared/types';
 import {
+  ALLOWED_GEMINI_MODELS,
   DEFAULT_GEMINI_MODEL,
   estimateAnalysisForVacancies,
   isGeminiConfigured,
   probeGeminiModel,
   resolveGeminiModel,
 } from './src/server/geminiAnalyzer';
+import { isGroqConfigured } from './src/server/groqAnalyzer';
 import {
   fetchHhAreasTree,
   fetchHhSuggestions,
@@ -76,6 +78,7 @@ async function startServer() {
       activeJob: getActiveJob(),
       aiCacheCount: getAiCacheCount(),
       geminiConfigured: isGeminiConfigured(),
+      groqConfigured: isGroqConfigured(),
       geminiModel: DEFAULT_GEMINI_MODEL,
       geminiUsage: getGeminiUsageSnapshot(),
     });
@@ -457,7 +460,7 @@ async function startServer() {
     const raw = body.limits && typeof body.limits === 'object' ? body.limits : {};
     const parsed: Partial<Record<AllowedGeminiModel, number>> = {};
 
-    for (const model of ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const) {
+    for (const model of ALLOWED_GEMINI_MODELS) {
       const val = Number(raw[model]);
       if (Number.isFinite(val) && val >= 0) {
         parsed[model] = Math.min(100000, Math.round(val));
@@ -469,7 +472,7 @@ async function startServer() {
       category: 'gemini',
       level: 'info',
       action: 'gemini.limits.update',
-      message: `Обновлены дневные лимиты моделей Gemini: ${JSON.stringify(parsed)}.`,
+      message: `Обновлены дневные лимиты моделей ИИ: ${JSON.stringify(parsed)}.`,
       details: { limits: parsed },
     });
     res.json({ ok: true, geminiUsage });
@@ -477,16 +480,15 @@ async function startServer() {
 
   app.post('/api/gemini/usage/reset', (req, res) => {
     const body = (req.body || {}) as { model?: string };
-    const targetModel =
-      body.model === 'gemini-4-hydrogen' || body.model === 'gemini-3.5-flash-lite'
-        ? body.model
-        : undefined;
+    const targetModel = ALLOWED_GEMINI_MODELS.includes(body.model as AllowedGeminiModel)
+      ? (body.model as AllowedGeminiModel)
+      : undefined;
     const geminiUsage = resetGeminiDailyUsage(targetModel);
     appendActivityLog({
       category: 'gemini',
       level: 'warn',
       action: 'gemini.usage.reset',
-      message: `Сброшен локальный счётчик запросов Gemini (${targetModel ?? 'все модели'}).`,
+      message: `Сброшен локальный счётчик запросов ИИ (${targetModel ?? 'все модели'}).`,
       details: { targetModel: targetModel ?? 'all' },
     });
     res.json({ ok: true, geminiUsage });
@@ -652,7 +654,7 @@ async function startServer() {
       category: 'system',
       level: 'info',
       action: 'server.start',
-      message: `Сервер ВакансияРадар запущен на ${HOST}:${PORT} (${isProduction ? 'prod' : 'dev'}, вакансий в базе: ${ws.vacancies.length}, Gemini ключ: ${isGeminiConfigured() ? 'подключён' : 'не задан'}).`,
+      message: `Сервер ВакансияРадар запущен на ${HOST}:${PORT} (${isProduction ? 'prod' : 'dev'}, вакансий в базе: ${ws.vacancies.length}, Gemini ключ: ${isGeminiConfigured() ? 'подключён' : 'не задан'}, Groq ключ: ${isGroqConfigured() ? 'подключён' : 'не задан'}).`,
       details: {
         host: HOST,
         port: PORT,
@@ -660,6 +662,7 @@ async function startServer() {
         vacanciesCount: ws.vacancies.length,
         aiCacheCount: getAiCacheCount(),
         geminiConfigured: isGeminiConfigured(),
+        groqConfigured: isGroqConfigured(),
         defaultModel: DEFAULT_GEMINI_MODEL,
       },
     });

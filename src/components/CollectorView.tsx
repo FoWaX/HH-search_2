@@ -20,13 +20,16 @@ import {
 } from '../lib/api';
 import { logClientAction } from '../lib/clientLogger';
 import {
+  AI_MODEL_OPTIONS,
   HH_EXPERIENCE_OPTIONS,
   KEYWORD_GROUP_LABELS,
   MAX_DESCRIPTION_CHARS,
   REQUIREMENT_LEVEL_LABELS,
+  getProviderForModel,
 } from '../shared/constants';
 import type {
   ActiveJobState,
+  AiProvider,
   AllowedGeminiModel,
   AnalysisEstimate,
   AnalyticsSummary,
@@ -51,6 +54,7 @@ interface CollectorViewProps {
   activeJob: ActiveJobState | null;
   aiCacheCount: number;
   geminiConfigured: boolean;
+  groqConfigured: boolean;
   geminiModel: string;
   geminiUsage: GeminiUsageSnapshot | null;
   onStartCollect: (payload: CollectRequestPayload) => Promise<void>;
@@ -79,6 +83,7 @@ export function CollectorView({
   activeJob,
   aiCacheCount,
   geminiConfigured,
+  groqConfigured,
   geminiModel,
   geminiUsage,
   onStartCollect,
@@ -128,15 +133,41 @@ export function CollectorView({
   const [manualSkills, setManualSkills] = useState('');
   const [manualDescription, setManualDescription] = useState('');
 
-  // Gemini batch config & pre-flight budget
-  const [selectedModel, setSelectedModel] = useState<AllowedGeminiModel>(
-    geminiModel === 'gemini-3.5-flash-lite' ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen',
-  );
-  const [batchSize, setBatchSize] = useState(6);
-  const [delaySec, setDelaySec] = useState(4.5);
+  // AI batch config & pre-flight budget (Gemini + Groq)
+  const initialModelOption = AI_MODEL_OPTIONS.find((m) => m.id === geminiModel) ?? AI_MODEL_OPTIONS[0];
+  const [selectedModel, setSelectedModel] = useState<AllowedGeminiModel>(initialModelOption.id);
+  const [batchSize, setBatchSize] = useState(initialModelOption.recommendedBatchSize);
+  const [delaySec, setDelaySec] = useState(initialModelOption.recommendedDelaySec);
   const [estimate, setEstimate] = useState<AnalysisEstimate | null>(null);
   const [probingModel, setProbingModel] = useState<AllowedGeminiModel | null>(null);
   const [probeFeedback, setProbeFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+
+  const selectedProvider: AiProvider = getProviderForModel(selectedModel);
+  const providerModels = useMemo(
+    () => AI_MODEL_OPTIONS.filter((m) => m.provider === selectedProvider),
+    [selectedProvider],
+  );
+
+  function handleSelectModel(nextModel: AllowedGeminiModel) {
+    const prevProvider = getProviderForModel(selectedModel);
+    const nextOption = AI_MODEL_OPTIONS.find((m) => m.id === nextModel) ?? AI_MODEL_OPTIONS[0];
+    setSelectedModel(nextModel);
+    setProbeFeedback(null);
+    if (prevProvider !== nextOption.provider) {
+      setBatchSize(nextOption.recommendedBatchSize);
+      setDelaySec(nextOption.recommendedDelaySec);
+    }
+    logClientAction('ui.gemini.model.change', `Выбрана модель ИИ (${nextOption.provider}): ${nextModel}.`, {
+      category: 'gemini',
+      details: { provider: nextOption.provider, model: nextModel },
+    });
+  }
+
+  function handleSelectProvider(nextProvider: AiProvider) {
+    if (nextProvider === selectedProvider) return;
+    const defaultOpt = AI_MODEL_OPTIONS.find((m) => m.provider === nextProvider) ?? AI_MODEL_OPTIONS[0];
+    handleSelectModel(defaultOpt.id);
+  }
 
   // Collected vacancies table controls
   const [vacanciesView, setVacanciesView] = useState<VacanciesListView>('all');
@@ -860,18 +891,25 @@ export function CollectorView({
         </div>
       </section>
 
-      {/* Gemini Batch Processing Bar */}
+      {/* AI Batch Processing Bar (Gemini & Groq) */}
       <section className="rounded-lg border border-slate-200 bg-white overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
           <div className="space-y-1">
             <h2 className="text-sm font-semibold text-slate-900">
-              Пакетный ИИ-разбор описаний (Gemini API)
+              Пакетный ИИ-разбор описаний (Gemini / Groq API)
             </h2>
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
               <span>
-                Ключ на сервере:{' '}
+                Gemini:{' '}
                 <strong className={geminiConfigured ? 'font-medium text-emerald-700' : 'font-medium text-amber-700'}>
-                  {geminiConfigured ? 'подключён' : 'не задан в .env'}
+                  {geminiConfigured ? 'подключён' : 'не задан'}
+                </strong>
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                Groq:{' '}
+                <strong className={groqConfigured ? 'font-medium text-emerald-700' : 'font-medium text-amber-700'}>
+                  {groqConfigured ? 'подключён' : 'не задан (GROQ_API_KEY)'}
                 </strong>
               </span>
               <span aria-hidden="true">·</span>
@@ -889,23 +927,55 @@ export function CollectorView({
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
+            <div className="inline-flex items-center gap-1.5 text-xs text-slate-600">
+              <span>Провайдер:</span>
+              <div
+                role="group"
+                aria-label="Выбор ИИ-провайдера"
+                className="inline-flex items-center rounded-md border border-slate-300 bg-slate-100 p-0.5"
+              >
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  aria-pressed={selectedProvider === 'gemini'}
+                  onClick={() => handleSelectProvider('gemini')}
+                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    selectedProvider === 'gemini'
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Google Gemini
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  aria-pressed={selectedProvider === 'groq'}
+                  onClick={() => handleSelectProvider('groq')}
+                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    selectedProvider === 'groq'
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Groq API
+                </button>
+              </div>
+            </div>
+
             <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
               <span>Модель:</span>
               <select
-                aria-label="Модель Gemini"
+                aria-label="Модель ИИ"
                 value={selectedModel}
-                onChange={(e) => {
-                  const next = e.target.value as AllowedGeminiModel;
-                  setSelectedModel(next);
-                  logClientAction('ui.gemini.model.change', `Выбрана модель Gemini: ${next}.`, {
-                    category: 'gemini',
-                    details: { model: next },
-                  });
-                }}
+                onChange={(e) => handleSelectModel(e.target.value as AllowedGeminiModel)}
                 className="rounded border border-slate-300 bg-white px-2 py-1.5 font-mono text-xs text-slate-900"
               >
-                <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
-                <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
+                {providerModels.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.shortLabel}
+                  </option>
+                ))}
               </select>
             </label>
 
@@ -940,6 +1010,8 @@ export function CollectorView({
                 <option value={4.5}>4.5 сек</option>
                 <option value={7}>7 сек</option>
                 <option value={12}>12 сек</option>
+                <option value={15}>15 сек</option>
+                <option value={20}>20 сек</option>
               </select>
             </label>
 
@@ -986,13 +1058,15 @@ export function CollectorView({
         <GeminiBudgetPanel
           usage={geminiUsage}
           estimate={estimate}
+          selectedProvider={selectedProvider}
           selectedModel={selectedModel}
           batchSize={batchSize}
           geminiConfigured={geminiConfigured}
+          groqConfigured={groqConfigured}
           isBusy={isBusy}
           probingModel={probingModel}
           probeFeedback={probeFeedback}
-          onSelectModel={setSelectedModel}
+          onSelectModel={handleSelectModel}
           onChangeBatchSize={setBatchSize}
           onProbeModel={handleProbeModel}
           onUpdateLimit={onUpdateGeminiLimit}

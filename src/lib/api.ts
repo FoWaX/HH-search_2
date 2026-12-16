@@ -20,6 +20,7 @@ export interface WorkspaceBootstrapResponse {
   activeJob: ActiveJobState | null;
   aiCacheCount: number;
   geminiConfigured: boolean;
+  groqConfigured: boolean;
   geminiModel: string;
   geminiUsage: GeminiUsageSnapshot;
 }

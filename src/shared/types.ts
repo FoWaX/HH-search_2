@@ -218,7 +218,16 @@ export interface ManualVacancyPayload {
   keySkills: string[];
 }
 
-export type AllowedGeminiModel = 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
+export type AiProvider = 'gemini' | 'groq';
+
+export type AllowedGeminiModel =
+  | 'gemini-4-hydrogen'
+  | 'gemini-3.5-flash-lite'
+  | 'openai/gpt-oss-120b'
+  | 'qwen/qwen3.8-27b'
+  | 'openai/gpt-oss-20b';
+
+export type AllowedAiModel = AllowedGeminiModel;
 
 export type GeminiModelHealth = 'unknown' | 'ok' | 'quota_exhausted' | 'rate_limited' | 'error';
 
@@ -226,6 +235,7 @@ export type GeminiQuotaScope = 'daily' | 'minute' | 'unknown';
 
 export interface GeminiModelUsageState {
   model: AllowedGeminiModel;
+  provider?: AiProvider;
   requestsToday: number;
   tokensToday: number;
   requestsLastMinute: number;
@@ -244,6 +254,7 @@ export interface GeminiUsageSnapshot {
 
 export interface AnalysisEstimate {
   model: AllowedGeminiModel;
+  provider?: AiProvider;
   batchSize: number;
   totalTarget: number;
   cachedCount: number;

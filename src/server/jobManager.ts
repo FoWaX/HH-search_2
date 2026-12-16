@@ -3,9 +3,12 @@ import {
   MAX_BATCH_CHARS,
   MAX_BATCH_ITEMS,
   MAX_DESCRIPTION_CHARS,
+  MAX_GROQ_BATCH_CHARS,
+  getProviderForModel,
 } from '../shared/constants';
 import type {
   ActiveJobState,
+  AllowedGeminiModel,
   AnalyzeRequestPayload,
   CollectRequestPayload,
   IncompleteReason,
@@ -19,7 +22,7 @@ import {
   computeDescriptionHash,
   executeBatchWithSplitRecovery,
   isGemini503Error,
-  isGeminiConfigured,
+  isModelConfigured,
   resolveGeminiModel,
 } from './geminiAnalyzer';
 import {
@@ -55,7 +58,7 @@ export interface AnalysisRunnerDeps {
   saveWs: typeof saveWorkspace;
   getCached: typeof getCachedExtraction;
   setCached: typeof setCachedExtraction;
-  isConfigured: typeof isGeminiConfigured;
+  isConfigured: (model?: AllowedGeminiModel) => boolean;
   runBatch: typeof analyzeVacancyBatch;
   recordOutcome: typeof recordGeminiCallOutcome;
   recordNotice: (notice: RunNotice) => void;
@@ -774,7 +777,7 @@ export async function runAnalysis(
     saveWs: depsOverrides?.saveWs ?? saveWorkspace,
     getCached: depsOverrides?.getCached ?? getCachedExtraction,
     setCached: depsOverrides?.setCached ?? setCachedExtraction,
-    isConfigured: depsOverrides?.isConfigured ?? isGeminiConfigured,
+    isConfigured: depsOverrides?.isConfigured ?? isModelConfigured,
     runBatch: depsOverrides?.runBatch ?? analyzeVacancyBatch,
     recordOutcome: depsOverrides?.recordOutcome ?? recordGeminiCallOutcome,
     recordNotice: depsOverrides?.recordNotice ?? recordAnalysisNotice,
@@ -782,6 +785,8 @@ export async function runAnalysis(
   };
 
   const model = resolveGeminiModel(payload.model);
+  const provider = getProviderForModel(model);
+  const providerLabel = provider === 'groq' ? 'Groq' : 'Gemini';
   const batchSize = Math.max(1, Math.min(MAX_BATCH_ITEMS, Number(payload.batchSize) || 6));
   const delayMs = Math.max(1000, Math.min(20000, Number(payload.delayMs) || 4500));
   const forceReanalyze = Boolean(payload.forceReanalyze);
@@ -843,24 +848,28 @@ export async function runAnalysis(
       activeJob.fromCache = fromCache;
     }
 
-    // Step 2: Check Gemini API key before sending uncached batches
-    if (uncached.length > 0 && !deps.isConfigured()) {
+    // Step 2: Check provider API key before sending uncached batches
+    if (uncached.length > 0 && !deps.isConfigured(model)) {
       stopReason = 'missing_api_key';
       warningMessage =
-        'Переменная GEMINI_API_KEY не настроена на сервере. Добавьте бесплатный ключ в .env (или в панель секретов) и перезапустите сервер. Кэшированные вакансии уже применены.';
+        provider === 'groq'
+          ? 'Переменная GROQ_API_KEY не настроена на сервере. Добавьте бесплатный ключ с console.groq.com в панель Secrets (или .env) и перезапустите сервер. Кэшированные вакансии уже применены.'
+          : 'Переменная GEMINI_API_KEY не настроена на сервере. Добавьте бесплатный ключ в .env (или в панель секретов) и перезапустите сервер. Кэшированные вакансии уже применены.';
 
       const ws = deps.loadWs();
       for (const v of uncached) {
         const found = ws.vacancies.find((item) => item.id === v.id);
         if (found) {
           found.analysisStatus = 'failed';
-          found.analysisError = 'Не задан GEMINI_API_KEY на сервере.';
+          found.analysisError =
+            provider === 'groq' ? 'Не задан GROQ_API_KEY на сервере.' : 'Не задан GEMINI_API_KEY на сервере.';
         }
       }
       deps.saveWs(ws);
       failed += uncached.length;
     } else if (uncached.length > 0) {
-      const allBatches = buildAnalysisBatches(uncached, batchSize, MAX_BATCH_CHARS);
+      const maxCharsForProvider = provider === 'groq' ? MAX_GROQ_BATCH_CHARS : MAX_BATCH_CHARS;
+      const allBatches = buildAnalysisBatches(uncached, batchSize, maxCharsForProvider);
       const maxRequests =
         typeof payload.maxRequests === 'number' && Number.isFinite(payload.maxRequests) && payload.maxRequests > 0
           ? Math.floor(payload.maxRequests)
@@ -872,8 +881,9 @@ export async function runAnalysis(
         category: 'gemini',
         level: 'info',
         action: 'gemini.analyze.start',
-        message: `Запуск ИИ-разбора (${model}): всего ${targetIds.length} вак., из кэша ${fromCache}, к отправке ${uncached.length} вак. в ${batches.length} пакетах (пауза ${(delayMs / 1000).toFixed(1)}с).`,
+        message: `Запуск ИИ-разбора (${providerLabel} · ${model}): всего ${targetIds.length} вак., из кэша ${fromCache}, к отправке ${uncached.length} вак. в ${batches.length} пакетах (пауза ${(delayMs / 1000).toFixed(1)}с).`,
         details: {
+          provider,
           model,
           totalTarget: targetIds.length,
           fromCache,
@@ -896,7 +906,7 @@ export async function runAnalysis(
 
         const batch = batches[bIdx];
         if (activeJob) {
-          activeJob.stage = `Пакет ${bIdx + 1} из ${batches.length} (${batch.length} вак.) — запрос к Gemini (${model})…`;
+          activeJob.stage = `Пакет ${bIdx + 1} из ${batches.length} (${batch.length} вак.) — запрос к ${providerLabel} (${model})…`;
         }
 
         let batchMap: Map<string, Vacancy['extractedKeywords']> | null = null;
@@ -1005,7 +1015,7 @@ export async function runAnalysis(
               category: 'gemini',
               level: lastErrInfo.retryable && attempt < GEMINI_BATCH_MAX_ATTEMPTS - 1 ? 'warn' : 'error',
               action: 'gemini.batch.error',
-              message: `Ошибка Gemini (${model}) на пакете ${bIdx + 1}/${batches.length}, попытка ${attempt + 1}/${GEMINI_BATCH_MAX_ATTEMPTS}: ${lastErrInfo.message}`,
+              message: `Ошибка ${providerLabel} (${model}) на пакете ${bIdx + 1}/${batches.length}, попытка ${attempt + 1}/${GEMINI_BATCH_MAX_ATTEMPTS}: ${lastErrInfo.message}`,
               details: {
                 model,
                 batchIndex: bIdx + 1,
@@ -1070,7 +1080,7 @@ export async function runAnalysis(
           if (isGemini503Error(lastErrInfo)) {
             stopReason = 'ai_error';
             const remainingBatches = batches.length - (bIdx + 1);
-            warningMessage = `Пакет ${bIdx + 1} из ${batches.length} не прошёл за ${GEMINI_BATCH_MAX_ATTEMPTS} попытки (пауза по ${Math.round(GEMINI_503_RETRY_DELAY_MS / 1000)} сек) из-за ошибки 503 UNAVAILABLE на стороне Google. ${
+            warningMessage = `Пакет ${bIdx + 1} из ${batches.length} не прошёл за ${GEMINI_BATCH_MAX_ATTEMPTS} попытки (пауза по ${Math.round(GEMINI_503_RETRY_DELAY_MS / 1000)} сек) из-за ошибки 503 UNAVAILABLE на стороне ${provider === 'groq' ? 'Groq' : 'Google'}. ${
               remainingBatches > 0
                 ? `Прогон остальных пакетов (${remainingBatches}) остановлен, чтобы не тратить дневной лимит впустую; `
                 : ''
@@ -1081,6 +1091,7 @@ export async function runAnalysis(
               action: 'gemini.analyze.stopped_on_503',
               message: warningMessage,
               details: {
+                provider,
                 model,
                 failedBatchIndex: bIdx + 1,
                 batchesTotal: batches.length,
@@ -1147,13 +1158,26 @@ export async function runAnalysis(
             }
             const partialClassified = classifyGeminiError(batchPartialLastError);
             if (
-              partialClassified.reason === 'ai_quota' ||
               partialClassified.reason === 'missing_api_key' ||
-              partialClassified.reason === 'ai_location_blocked'
+              partialClassified.reason === 'ai_location_blocked' ||
+              (partialClassified.reason === 'ai_quota' && !partialClassified.retryable)
             ) {
               stopReason = partialClassified.reason;
               warningMessage = partialClassified.message;
               break;
+            }
+            if (partialClassified.reason === 'ai_quota' && partialClassified.retryable && bIdx + 1 < batches.length) {
+              const cooldownMs = Math.min(65000, Math.max(delayMs, ((partialClassified.retryAfterSec ?? 15) + 2) * 1000));
+              if (activeJob) {
+                activeJob.stage = `Пауза ${Math.round(cooldownMs / 1000)} сек после минутного лимита ${providerLabel} перед следующим пакетом…`;
+              }
+              const continued = await deps.sleep(cooldownMs, signal);
+              if (!continued) {
+                stopReason = 'stopped_by_user';
+                warningMessage = `ИИ-разбор остановлен пользователем. Разобрано ${completed} из ${targetIds.length} вакансий.`;
+                break;
+              }
+              continue;
             }
           }
         }

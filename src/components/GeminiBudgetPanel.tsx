@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { Activity, AlertTriangle, CheckCircle2, ExternalLink, RotateCcw } from 'lucide-react';
+import { AI_MODEL_OPTIONS, getAiModelOption, getProviderForModel } from '../shared/constants';
 import type {
+  AiProvider,
   AllowedGeminiModel,
   AnalysisEstimate,
   GeminiModelHealth,
@@ -10,9 +12,11 @@ import type {
 interface GeminiBudgetPanelProps {
   usage: GeminiUsageSnapshot | null;
   estimate: AnalysisEstimate | null;
+  selectedProvider: AiProvider;
   selectedModel: AllowedGeminiModel;
   batchSize: number;
   geminiConfigured: boolean;
+  groqConfigured: boolean;
   isBusy: boolean;
   probingModel: AllowedGeminiModel | null;
   probeFeedback: { ok: boolean; message: string } | null;
@@ -23,11 +27,6 @@ interface GeminiBudgetPanelProps {
   onResetUsage: () => Promise<void>;
   onStartCappedAnalyze: (maxRequests: number) => Promise<void>;
 }
-
-const MODEL_META: Record<AllowedGeminiModel, { subtitle: string }> = {
-  'gemini-4-hydrogen': { subtitle: 'Основная · точнее разбор' },
-  'gemini-3.5-flash-lite': { subtitle: 'Облегчённая · резервная квота' },
-};
 
 function formatTimeShort(iso?: string): string {
   if (!iso) return '';
@@ -55,9 +54,11 @@ function renderStatusLabel(status: GeminiModelHealth, lastCheckedAt?: string) {
 export function GeminiBudgetPanel({
   usage,
   estimate,
+  selectedProvider,
   selectedModel,
   batchSize,
   geminiConfigured,
+  groqConfigured,
   isBusy,
   probingModel,
   probeFeedback,
@@ -68,43 +69,87 @@ export function GeminiBudgetPanel({
   onResetUsage,
   onStartCappedAnalyze,
 }: GeminiBudgetPanelProps) {
-  const [limitDrafts, setLimitDrafts] = useState<Record<AllowedGeminiModel, string>>({
-    'gemini-4-hydrogen': '20',
-    'gemini-3.5-flash-lite': '20',
-  });
+  const [limitDrafts, setLimitDrafts] = useState<Record<AllowedGeminiModel, string>>(() =>
+    Object.fromEntries(
+      AI_MODEL_OPTIONS.map((m) => [m.id, String(m.defaultDailyLimit)]),
+    ) as Record<AllowedGeminiModel, string>,
+  );
 
   useEffect(() => {
     if (!usage) return;
-    setLimitDrafts({
-      'gemini-4-hydrogen': String(usage.models['gemini-4-hydrogen'].dailyLimit),
-      'gemini-3.5-flash-lite': String(usage.models['gemini-3.5-flash-lite'].dailyLimit),
-    });
+    const next = {} as Record<AllowedGeminiModel, string>;
+    for (const opt of AI_MODEL_OPTIONS) {
+      next[opt.id] = String(usage.models[opt.id]?.dailyLimit ?? opt.defaultDailyLimit);
+    }
+    setLimitDrafts(next);
   }, [usage]);
 
   if (!usage) return null;
 
-  const modelsList: AllowedGeminiModel[] = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
-  const otherModel: AllowedGeminiModel =
-    selectedModel === 'gemini-4-hydrogen' ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
-  const otherUsage = usage.models[otherModel];
+  const providerOptions = AI_MODEL_OPTIONS.filter((m) => m.provider === selectedProvider);
+  const activeKeyConfigured = selectedProvider === 'groq' ? groqConfigured : geminiConfigured;
+  const providerDisplayName = selectedProvider === 'groq' ? 'Groq' : 'Gemini';
+
+  const alternativeModel = AI_MODEL_OPTIONS.find((opt) => {
+    if (opt.id === selectedModel) return false;
+    const keyReady = opt.provider === 'groq' ? groqConfigured : geminiConfigured;
+    if (!keyReady) return false;
+    const stat = usage.models[opt.id];
+    if (!stat || stat.lastStatus === 'quota_exhausted') return false;
+    return !estimate || stat.remainingEstimate >= estimate.requiredRequests;
+  });
 
   async function commitLimit(model: AllowedGeminiModel) {
+    const fallbackLimit = getAiModelOption(model).defaultDailyLimit;
     const raw = Number(limitDrafts[model]);
     if (!Number.isFinite(raw) || raw < 0) {
       setLimitDrafts((prev) => ({
         ...prev,
-        [model]: String(usage?.models[model].dailyLimit ?? 20),
+        [model]: String(usage?.models[model]?.dailyLimit ?? fallbackLimit),
       }));
       return;
     }
     const clamped = Math.min(100000, Math.round(raw));
-    if (clamped !== usage?.models[model].dailyLimit) {
+    if (clamped !== usage?.models[model]?.dailyLimit) {
       await onUpdateLimit(model, clamped);
     }
   }
 
   return (
     <div className="border-t border-slate-100 px-5 py-4 space-y-3.5 bg-slate-50/40">
+      {/* Missing provider key hint */}
+      {!activeKeyConfigured && (
+        <div
+          role="status"
+          className="rounded-md border border-amber-300 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-950"
+        >
+          {selectedProvider === 'groq' ? (
+            <p className="leading-relaxed">
+              Ключ <span className="font-mono font-semibold">GROQ_API_KEY</span> пока не задан на сервере.
+              Выпустите бесплатный ключ на{' '}
+              <a
+                href="https://console.groq.com/keys"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-0.5 font-medium text-blue-700 underline hover:text-blue-900"
+              >
+                console.groq.com/keys
+                <ExternalLink className="h-3 w-3" />
+              </a>
+              , добавьте его как секрет <span className="font-mono">GROQ_API_KEY</span> в{' '}
+              <strong>Settings → Secrets</strong> (или в <span className="font-mono">.env</span>) и
+              перезапустите сервер.
+            </p>
+          ) : (
+            <p className="leading-relaxed">
+              Ключ <span className="font-mono font-semibold">GEMINI_API_KEY</span> не задан на сервере.
+              Добавьте его в панель <strong>Settings → Secrets</strong> (или в{' '}
+              <span className="font-mono">.env</span>) или переключите провайдера на <strong>Groq API</strong>.
+            </p>
+          )}
+        </div>
+      )}
+
       {/* Pre-flight estimate bar (0 API calls) */}
       {estimate && estimate.totalTarget > 0 && (
         <div
@@ -124,7 +169,7 @@ export function GeminiBudgetPanel({
               )}
               <div className="space-y-1">
                 <p className="font-medium leading-snug">
-                  Предстоящий запуск ({selectedModel}): потребуется{' '}
+                  Предстоящий запуск ({providerDisplayName} · {selectedModel}): потребуется{' '}
                   <span className="font-mono tabular-nums font-semibold">
                     {estimate.requiredRequests}
                   </span>{' '}
@@ -132,8 +177,7 @@ export function GeminiBudgetPanel({
                     ? 'запрос'
                     : estimate.requiredRequests >= 2 && estimate.requiredRequests <= 4
                       ? 'запроса'
-                      : 'запросов'}{' '}
-                  к Gemini
+                      : 'запросов'}
                   {estimate.cachedCount > 0 && (
                     <span className="font-normal">
                       {' '}
@@ -148,6 +192,14 @@ export function GeminiBudgetPanel({
                   )}
                   .
                 </p>
+
+                {selectedProvider === 'groq' && batchSize > 3 && estimate.requiredRequests > 0 && (
+                  <p className="text-[11px] leading-relaxed text-slate-700">
+                    На бесплатном тарифе Groq лимит ~8 000 токенов/мин — пакеты автоматически
+                    ограничиваются по объёму текста (до 14 000 симв. на запрос), чтобы не упираться в
+                    минутный потолок.
+                  </p>
+                )}
 
                 {estimate.willExceedLimit ? (
                   <p className="leading-relaxed text-amber-900">
@@ -179,18 +231,17 @@ export function GeminiBudgetPanel({
                     Разобрать в пределах остатка ({estimate.remainingEstimate} запр.)
                   </button>
                 )}
-                {otherUsage.lastStatus !== 'quota_exhausted' &&
-                  otherUsage.remainingEstimate >= estimate.requiredRequests && (
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => onSelectModel(otherModel)}
-                      className="rounded-md border border-amber-400 bg-white px-2.5 py-1.5 text-xs font-medium text-amber-950 hover:bg-amber-100/60 whitespace-nowrap cursor-pointer"
-                    >
-                      Переключить на {otherModel}
-                    </button>
-                  )}
-                {batchSize < 12 && (
+                {alternativeModel && (
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => onSelectModel(alternativeModel.id)}
+                    className="rounded-md border border-amber-400 bg-white px-2.5 py-1.5 text-xs font-medium text-amber-950 hover:bg-amber-100/60 whitespace-nowrap cursor-pointer"
+                  >
+                    Переключить на {alternativeModel.shortLabel}
+                  </button>
+                )}
+                {selectedProvider === 'gemini' && batchSize < 12 && (
                   <button
                     type="button"
                     disabled={isBusy}
@@ -206,12 +257,20 @@ export function GeminiBudgetPanel({
         </div>
       )}
 
-      {/* Per-model status & quota cards */}
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-        {modelsList.map((model) => {
+      {/* Per-model status & quota cards for active provider */}
+      <div
+        className={`grid grid-cols-1 gap-3 ${
+          providerOptions.length >= 3 ? 'md:grid-cols-3' : 'md:grid-cols-2'
+        }`}
+      >
+        {providerOptions.map((opt) => {
+          const model = opt.id;
           const stat = usage.models[model];
+          if (!stat) return null;
           const isSelected = model === selectedModel;
           const isProbing = probingModel === model;
+          const modelKeyConfigured =
+            getProviderForModel(model) === 'groq' ? groqConfigured : geminiConfigured;
           const remainingClass =
             stat.lastStatus === 'quota_exhausted' || stat.remainingEstimate === 0
               ? 'text-red-700 font-semibold'
@@ -235,21 +294,21 @@ export function GeminiBudgetPanel({
                   className="text-left min-w-0 cursor-pointer"
                 >
                   <div className="flex items-center gap-2">
-                    <span className="font-mono text-xs font-semibold text-slate-900">{model}</span>
+                    <span className="font-mono text-xs font-semibold text-slate-900 break-all">
+                      {opt.shortLabel}
+                    </span>
                     {isSelected && (
-                      <span className="text-[11px] font-medium text-blue-700">· выбрана</span>
+                      <span className="text-[11px] font-medium text-blue-700 shrink-0">· выбрана</span>
                     )}
                   </div>
-                  <div className="mt-0.5 text-[11px] text-slate-500">
-                    {MODEL_META[model].subtitle}
-                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-500">{opt.subtitle}</div>
                 </button>
 
                 <button
                   type="button"
-                  disabled={!geminiConfigured || isBusy || probingModel !== null}
+                  disabled={!modelKeyConfigured || isBusy || probingModel !== null}
                   onClick={() => void onProbeModel(model)}
-                  title="Отправит 1 минимальный тестовый запрос к этой модели, чтобы проверить, отвечает ли она или выдаёт 429"
+                  title="Отправит 1 минимальный тестовый запрос к этой модели, чтобы проверить, отвечает ли она или выдаёт лимит"
                   className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Activity className={`h-3 w-3 ${isProbing ? 'animate-pulse text-blue-600' : ''}`} />
@@ -271,7 +330,7 @@ export function GeminiBudgetPanel({
                       min={0}
                       max={100000}
                       aria-label={`Дневной лимит запросов для ${model}`}
-                      value={limitDrafts[model]}
+                      value={limitDrafts[model] ?? String(opt.defaultDailyLimit)}
                       onChange={(e) =>
                         setLimitDrafts((prev) => ({ ...prev, [model]: e.target.value }))
                       }
@@ -309,23 +368,40 @@ export function GeminiBudgetPanel({
         </p>
       )}
 
-      {/* Honest disclaimer + AI Studio usage link + counter reset */}
+      {/* Honest disclaimer + provider limits link + counter reset */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
-        <p className="leading-relaxed">
-          Google Gemini API не отдаёт точный остаток квоты по запросу — приложение считает все
-          отправленные запросы (включая неудавшиеся, сброс в 00:00 PT / тихоокеанское время, текущая
-          дата: {usage.usageDateUtc} PT) и фиксирует ответы 429. Точный остаток по аккаунту:{' '}
-          <a
-            href="https://aistudio.google.com/usage"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-0.5 font-medium text-blue-700 hover:underline"
-          >
-            Google AI Studio
-            <ExternalLink className="h-3 w-3" />
-          </a>
-          .
-        </p>
+        {selectedProvider === 'groq' ? (
+          <p className="leading-relaxed">
+            Groq на бесплатном тарифе обычно ограничивает поток на уровне ~8 000 токенов/мин и 100–1 000
+            запросов/день (используйте пакеты по 1–2 вакансии с паузой 15 сек). Точные лимиты вашего аккаунта:{' '}
+            <a
+              href="https://console.groq.com/settings/limits"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-0.5 font-medium text-blue-700 hover:underline"
+            >
+              Groq Console Limits
+              <ExternalLink className="h-3 w-3" />
+            </a>
+            .
+          </p>
+        ) : (
+          <p className="leading-relaxed">
+            Google Gemini API не отдаёт точный остаток квоты по запросу — приложение считает все
+            отправленные запросы (включая неудавшиеся, сброс в 00:00 PT / тихоокеанское время, текущая
+            дата: {usage.usageDateUtc} PT) и фиксирует ответы 429. Точный остаток по аккаунту:{' '}
+            <a
+              href="https://aistudio.google.com/usage"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-0.5 font-medium text-blue-700 hover:underline"
+            >
+              Google AI Studio
+              <ExternalLink className="h-3 w-3" />
+            </a>
+            .
+          </p>
+        )}
 
         <button
           type="button"
