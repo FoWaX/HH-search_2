@@ -4,6 +4,9 @@ import {
   MAX_BATCH_ITEMS,
   MAX_DESCRIPTION_CHARS,
   MAX_GROQ_BATCH_CHARS,
+  MAX_SEARCH_QUERIES,
+  formatSearchQueryLabel,
+  getExperienceLabel,
   getProviderForModel,
 } from '../shared/constants';
 import type {
@@ -13,6 +16,7 @@ import type {
   CollectRequestPayload,
   IncompleteReason,
   RunNotice,
+  SearchQueryProgress,
   Vacancy,
 } from '../shared/types';
 import {
@@ -42,6 +46,11 @@ import {
   setCachedExtraction,
 } from './storage';
 import { appendActivityLog } from './activityLogger';
+import {
+  DEFAULT_AI_REQUEST_TIMEOUT_MS,
+  isAbortError,
+  runWithAbortAndTimeout,
+} from './requestControl';
 
 export interface CollectionRunnerDeps {
   fetchSearchPage: typeof fetchHhSafe;
@@ -59,10 +68,16 @@ export interface AnalysisRunnerDeps {
   getCached: typeof getCachedExtraction;
   setCached: typeof setCachedExtraction;
   isConfigured: (model?: AllowedGeminiModel) => boolean;
-  runBatch: typeof analyzeVacancyBatch;
+  runBatch: (
+    vacancies: Vacancy[],
+    model?: AllowedGeminiModel,
+    signal?: AbortSignal,
+    timeoutMs?: number,
+  ) => ReturnType<typeof analyzeVacancyBatch>;
   recordOutcome: typeof recordGeminiCallOutcome;
   recordNotice: (notice: RunNotice) => void;
   sleep: (ms: number, signal: AbortSignal) => Promise<boolean>;
+  requestTimeoutMs: number;
 }
 
 export const GEMINI_BATCH_MAX_ATTEMPTS = 3;
@@ -90,8 +105,18 @@ export function getActiveJob(): ActiveJobState | null {
   return activeJob;
 }
 
-export function requestStopActiveJob(): ActiveJobState | null {
-  if (activeJob && activeJob.status === 'running') {
+/** Test/internal helper to seed or clear in-memory activeJob cleanly. */
+export function _setActiveJobForTest(job: ActiveJobState | null, controller: AbortController | null = null): void {
+  activeJob = job;
+  activeAbortController = controller;
+}
+
+export function requestStopActiveJob(options?: {
+  persistNotice?: (kind: ActiveJobState['kind'], notice: RunNotice) => void;
+}): ActiveJobState | null {
+  if (!activeJob) return null;
+
+  if (activeJob.status === 'running') {
     appendActivityLog({
       category: 'job',
       level: 'warn',
@@ -102,10 +127,62 @@ export function requestStopActiveJob(): ActiveJobState | null {
     activeJob = {
       ...activeJob,
       status: 'stopping',
-      stage: 'Останавливаем задачу и сохраняем уже полученные данные…',
+      stage: 'Останавливаем текущий запрос и сохраняем уже полученные данные… Если API не отвечает, нажмите «Остановить принудительно».',
     };
     activeAbortController?.abort();
+    return activeJob;
   }
+
+  if (activeJob.status === 'stopping') {
+    const stoppedJob = activeJob;
+    const message = `Задача принудительно остановлена пользователем. Сохранено ${stoppedJob.completed} из ${stoppedJob.total}.`;
+    appendActivityLog({
+      category: 'job',
+      level: 'warn',
+      action: 'job.stop.forced',
+      message,
+      details: { jobId: stoppedJob.id, kind: stoppedJob.kind, completed: stoppedJob.completed, total: stoppedJob.total },
+    });
+    activeAbortController?.abort();
+    activeAbortController = null;
+
+    const notice: RunNotice = {
+      id: `notice-${Date.now()}`,
+      kind: stoppedJob.kind,
+      status: 'stopped',
+      reason: 'stopped_by_user',
+      message,
+      completedCount: stoppedJob.completed,
+      expectedCount: stoppedJob.total,
+      timestamp: new Date().toISOString(),
+    };
+    if (options?.persistNotice) {
+      options.persistNotice(stoppedJob.kind, notice);
+    } else {
+      try {
+        const ws = loadWorkspace();
+        if (stoppedJob.kind === 'collection') {
+          ws.lastCollectionNotice = notice;
+        } else {
+          ws.lastAnalysisNotice = notice;
+        }
+        saveWorkspace(ws);
+      } catch {
+        // Never block force-stop if disk write fails
+      }
+    }
+
+    activeJob = {
+      ...stoppedJob,
+      status: 'stopped',
+      stage: message,
+      reason: 'stopped_by_user',
+      warningMessage: message,
+      finishedAt: new Date().toISOString(),
+    };
+    return activeJob;
+  }
+
   return activeJob;
 }
 
@@ -127,6 +204,8 @@ function upsertVacanciesIntoWorkspace(newItems: Vacancy[]): void {
         descriptionTruncated: existing.descriptionTruncated,
         truncatedFromChars: existing.truncatedFromChars,
         extractedKeywords: existing.extractedKeywords,
+        droppedHallucinatedCount: existing.droppedHallucinatedCount,
+        droppedHallucinatedTerms: existing.droppedHallucinatedTerms,
         fromCache: existing.fromCache,
       });
     } else {
@@ -155,6 +234,8 @@ function replaceVacanciesInWorkspace(newItems: Vacancy[]): void {
         descriptionTruncated: existing.descriptionTruncated,
         truncatedFromChars: existing.truncatedFromChars,
         extractedKeywords: existing.extractedKeywords,
+        droppedHallucinatedCount: existing.droppedHallucinatedCount,
+        droppedHallucinatedTerms: existing.droppedHallucinatedTerms,
         fromCache: existing.fromCache,
       };
     }
@@ -166,9 +247,9 @@ function replaceVacanciesInWorkspace(newItems: Vacancy[]): void {
   appendActivityLog({
     category: 'workspace',
     level: 'info',
-    action: 'vacancies.replace_on_first_collected',
-    message: `Предыдущая выборка (${prevCount} вак.) заменена после получения первой новой вакансии.`,
-    details: { removedCount: prevCount, initialNewCount: nextVacancies.length },
+    action: 'vacancies.replace_committed',
+    message: `Предыдущая выборка (${prevCount} вак.) заменена новой выборкой (${nextVacancies.length} вак.).`,
+    details: { removedCount: prevCount, newCount: nextVacancies.length },
   });
 }
 
@@ -182,6 +263,54 @@ function recordAnalysisNotice(notice: RunNotice): void {
   const ws = loadWorkspace();
   ws.lastAnalysisNotice = notice;
   saveWorkspace(ws);
+}
+
+interface NormalizedSearchEntry {
+  index: number; // 1-based
+  query: string;
+  experience: string;
+  experienceLabel: string;
+  label: string;
+  limit: number;
+  selectedHhIds?: string[];
+}
+
+function normalizeSearchEntries(payload: CollectRequestPayload, fallbackLimit: number): NormalizedSearchEntry[] {
+  if (payload.mode !== 'search') return [];
+  const rawList =
+    Array.isArray(payload.queries) && payload.queries.length > 0
+      ? payload.queries.slice(0, MAX_SEARCH_QUERIES)
+      : [
+          {
+            query: payload.query ?? '',
+            experience: payload.experience ?? '',
+            limit: fallbackLimit,
+            selectedHhIds: payload.selectedHhIds,
+          },
+        ];
+
+  const entries: NormalizedSearchEntry[] = [];
+  for (const raw of rawList) {
+    const query = (raw.query ?? '').trim();
+    const selectedHhIds = Array.isArray(raw.selectedHhIds)
+      ? raw.selectedHhIds.map((id) => String(id).trim()).filter((id) => /^\d{5,12}$/.test(id))
+      : undefined;
+    if (!query && (!selectedHhIds || selectedHhIds.length === 0)) continue;
+    const experience = (raw.experience ?? '').trim();
+    const experienceLabel = getExperienceLabel(experience);
+    const label = formatSearchQueryLabel(query, experience);
+    const limit = Math.max(1, Math.min(60, Number(raw.limit) || fallbackLimit));
+    entries.push({
+      index: entries.length + 1,
+      query,
+      experience,
+      experienceLabel,
+      label,
+      limit,
+      selectedHhIds: selectedHhIds && selectedHhIds.length > 0 ? selectedHhIds : undefined,
+    });
+  }
+  return entries;
 }
 
 export function startCollectionJob(payload: CollectRequestPayload): {
@@ -204,18 +333,44 @@ export function startCollectionJob(payload: CollectRequestPayload): {
   const similarLimit = payload.includeSimilar
     ? Math.max(1, Math.min(50, Number(payload.similarLimit) || 10))
     : 0;
-  const initialTotal =
-    (payload.mode === 'urls' ? (payload.urls?.length ?? 0) : limit) + similarLimit;
+  const searchEntries = normalizeSearchEntries(payload, limit);
+  const queryProgress: SearchQueryProgress[] | undefined =
+    searchEntries.length > 0
+      ? searchEntries.map((e) => ({
+          index: e.index,
+          query: e.query,
+          experience: e.experience,
+          experienceLabel: e.experienceLabel,
+          label: e.label,
+          status: 'pending',
+          foundCount: e.selectedHhIds ? e.selectedHhIds.length : 0,
+          collectedCount: 0,
+          duplicatesSkipped: 0,
+          failedCount: 0,
+        }))
+      : undefined;
+
+  const initialPrimaryTotal =
+    payload.mode === 'urls'
+      ? (payload.urls?.length ?? 0)
+      : searchEntries.reduce((acc, e) => acc + (e.selectedHhIds ? e.selectedHhIds.length : e.limit), 0);
+  const initialTotal = initialPrimaryTotal + similarLimit;
 
   activeJob = {
     id: jobId,
     kind: 'collection',
     status: 'running',
-    stage: payload.mode === 'search' ? 'Запрос выдачи hh.ru…' : 'Проверка ссылок hh.ru…',
+    stage:
+      payload.mode === 'search'
+        ? searchEntries.length > 1
+          ? `Подготовка поиска по ${searchEntries.length} запросам hh.ru…`
+          : 'Запрос выдачи hh.ru…'
+        : 'Проверка ссылок hh.ru…',
     completed: 0,
     total: initialTotal,
     failed: 0,
     fromCache: 0,
+    queryProgress,
     startedAt: new Date().toISOString(),
   };
 
@@ -236,6 +391,7 @@ export async function runCollection(
   failedCount: number;
   stopReason?: IncompleteReason;
   warningMessage?: string;
+  queryProgress?: SearchQueryProgress[];
 }> {
   const deps: CollectionRunnerDeps = {
     fetchSearchPage: depsOverrides?.fetchSearchPage ?? fetchHhSafe,
@@ -254,12 +410,12 @@ export async function runCollection(
   let stopReason: IncompleteReason | undefined;
   let warningMessage: string | undefined;
   let searchNetworkError: string | undefined;
-  let hasReplacedExisting = false;
+  const stagedReplacement: Vacancy[] = [];
 
   const persistCollectedVacancy = (vacancy: Vacancy) => {
-    if (payload.replaceExisting && !hasReplacedExisting) {
-      hasReplacedExisting = true;
-      deps.replaceVacancies([vacancy]);
+    if (payload.replaceExisting) {
+      // Stage in memory and only replace existing workspace once collection finishes without captcha/block abort
+      stagedReplacement.push(vacancy);
     } else {
       deps.upsertVacancies([vacancy]);
     }
@@ -267,6 +423,27 @@ export async function runCollection(
 
   const selectedAreas = normalizeAreaIds(payload.areas, payload.area);
   const experience = (payload.experience ?? '').trim();
+  const searchEntries = normalizeSearchEntries(payload, limit);
+  const isMultiQuery = payload.mode === 'search' && searchEntries.length > 1;
+  const queryProgress: SearchQueryProgress[] = searchEntries.map((e) => ({
+    index: e.index,
+    query: e.query,
+    experience: e.experience,
+    experienceLabel: e.experienceLabel,
+    label: e.label,
+    status: 'pending',
+    foundCount: e.selectedHhIds ? e.selectedHhIds.length : 0,
+    collectedCount: 0,
+    duplicatesSkipped: 0,
+    failedCount: 0,
+  }));
+
+  const syncQueryProgressToJob = () => {
+    if (activeJob && queryProgress.length > 0) {
+      activeJob.queryProgress = queryProgress.map((qp) => ({ ...qp }));
+    }
+  };
+  syncQueryProgressToJob();
 
   appendActivityLog({
     category: 'hh',
@@ -275,10 +452,19 @@ export async function runCollection(
     message:
       payload.mode === 'urls'
         ? `Запуск загрузки по ссылкам hh.ru (${payload.urls?.length ?? 0} шт., похожих: ${similarLimit}).`
-        : `Запуск поиска hh.ru по запросу «${payload.query ?? ''}» (лимит: ${limit}, похожих: ${similarLimit}).`,
+        : isMultiQuery
+          ? `Запуск мульти-поиска hh.ru (${searchEntries.length} зап.: ${searchEntries.map((e) => `«${e.label}»`).join(', ')}; похожих: ${similarLimit}).`
+          : `Запуск поиска hh.ru по запросу «${payload.query ?? ''}» (лимит: ${limit}, похожих: ${similarLimit}).`,
     details: {
       mode: payload.mode,
       query: payload.query,
+      queriesCount: searchEntries.length,
+      queries: searchEntries.map((e) => ({
+        index: e.index,
+        label: e.label,
+        limit: e.limit,
+        selectedCount: e.selectedHhIds?.length ?? 0,
+      })),
       areas: selectedAreas,
       experience: experience || 'any',
       limit,
@@ -289,10 +475,95 @@ export async function runCollection(
   });
 
   try {
-    const primaryQueue: Array<{ hhId: string; source: Vacancy['source'] }> = [];
+    interface QueuedSeed {
+      hhId: string;
+      source: Vacancy['source'];
+      searchQuery?: string;
+      searchExperience?: string;
+      searchQueryLabel?: string;
+      searchQueryIndex?: number;
+    }
+
     const seenIds = new Set<string>();
+    const collectedSeeds: Array<{
+      hhId: string;
+      title: string;
+      searchQuery?: string;
+      searchExperience?: string;
+      searchQueryLabel?: string;
+      searchQueryIndex?: number;
+    }> = [];
+    let totalPlannedPrimary = 0;
+
+    const loadPrimaryItem = async (
+      item: QueuedSeed,
+      stageLabel: string,
+      progressEntry?: SearchQueryProgress,
+    ): Promise<'ok' | 'failed' | 'blocked'> => {
+      if (activeJob) {
+        activeJob.stage = stageLabel;
+      }
+
+      const detail = await deps.fetchVacancyDetail(item.hhId, item.source, signal);
+      if (detail.block?.blocked) {
+        stopReason = detail.block.reason;
+        warningMessage = `${detail.block.message} Собрано ${collectedPrimary} основных вакансий.`;
+        appendActivityLog({
+          category: 'hh',
+          level: 'error',
+          action: 'hh.vacancy.blocked',
+          message: `Блокировка/капча при загрузке вакансии #${item.hhId}: ${detail.block.message}`,
+          details: { hhId: item.hhId, reason: detail.block.reason, collectedPrimary },
+        });
+        return 'blocked';
+      }
+
+      if (detail.vacancy) {
+        const stamped: Vacancy = {
+          ...detail.vacancy,
+          searchQuery: item.searchQuery ?? detail.vacancy.searchQuery,
+          searchExperience: item.searchExperience ?? detail.vacancy.searchExperience,
+          searchQueryLabel: item.searchQueryLabel ?? detail.vacancy.searchQueryLabel,
+          searchQueryIndex: item.searchQueryIndex ?? detail.vacancy.searchQueryIndex,
+        };
+        persistCollectedVacancy(stamped);
+        collectedPrimary += 1;
+        if (progressEntry) progressEntry.collectedCount += 1;
+        collectedSeeds.push({
+          hhId: item.hhId,
+          title: stamped.title,
+          searchQuery: stamped.searchQuery,
+          searchExperience: stamped.searchExperience,
+          searchQueryLabel: stamped.searchQueryLabel,
+          searchQueryIndex: stamped.searchQueryIndex,
+        });
+        if (activeJob) {
+          activeJob.completed = collectedPrimary + collectedSimilar;
+          activeJob.failed = failedCount;
+        }
+        syncQueryProgressToJob();
+        return 'ok';
+      }
+
+      failedCount += 1;
+      if (progressEntry) progressEntry.failedCount += 1;
+      appendActivityLog({
+        category: 'hh',
+        level: 'warn',
+        action: 'hh.vacancy.failed',
+        message: `Не удалось загрузить или распарсить вакансию #${item.hhId}.`,
+        details: { hhId: item.hhId, error: detail.error, queryLabel: item.searchQueryLabel },
+      });
+      if (activeJob) {
+        activeJob.completed = collectedPrimary + collectedSimilar;
+        activeJob.failed = failedCount;
+      }
+      syncQueryProgressToJob();
+      return 'failed';
+    };
 
     if (payload.mode === 'urls') {
+      const primaryQueue: QueuedSeed[] = [];
       const rawUrls = payload.urls ?? [];
       expectedPrimary = rawUrls.length;
       for (const raw of rawUrls) {
@@ -306,176 +577,282 @@ export async function runCollection(
           primaryQueue.push({ hhId, source: 'hh_url' });
         }
       }
+      totalPlannedPrimary = primaryQueue.length;
+      if (activeJob) {
+        activeJob.total = Math.max(totalPlannedPrimary + similarLimit, expectedPrimary);
+        activeJob.failed = failedCount;
+      }
 
       if (primaryQueue.length === 0) {
         stopReason = 'partial_urls';
         warningMessage = 'Не найдено ни одной корректной ссылки формата https://hh.ru/vacancy/123456.';
-      }
-    } else {
-      const query = (payload.query ?? '').trim();
-      const maxPages = Math.min(5, Math.ceil(limit / 20) + 1);
-
-      for (let page = 0; page < maxPages; page += 1) {
-        if (signal.aborted) {
-          stopReason = 'stopped_by_user';
-          warningMessage = 'Сбор остановлен пользователем. Уже найденные вакансии сохранены.';
-          break;
-        }
-
-        if (activeJob) {
-          activeJob.stage = `Обычный поиск hh.ru — страница ${page + 1}…`;
-        }
-
-        const searchUrl = buildHhSearchUrl({
-          query,
-          areas: selectedAreas,
-          experience,
-          page,
-          itemsOnPage: 20,
-        });
-        const res = await deps.fetchSearchPage(searchUrl, signal);
-
-        if (res.block?.blocked) {
-          stopReason = res.block.reason;
-          warningMessage = res.block.message;
-          appendActivityLog({
-            category: 'hh',
-            level: 'error',
-            action: 'hh.search.blocked',
-            message: `hh.ru ограничил доступ на странице поиска ${page + 1}: ${res.block.message}`,
-            details: { page: page + 1, status: res.status, reason: res.block.reason, url: searchUrl },
-          });
-          break;
-        }
-
-        if (!res.ok) {
-          stopReason = 'network_error';
-          searchNetworkError = String(res.error || res.status);
-          warningMessage = `hh.ru вернул сетевую ошибку на странице поиска ${page + 1} (${searchNetworkError}). Вы можете вставить ссылки или текст вакансий вручную.`;
-          appendActivityLog({
-            category: 'hh',
-            level: 'error',
-            action: 'hh.search.error',
-            message: `Ошибка HTTP при поиске hh.ru (стр. ${page + 1}): ${searchNetworkError}`,
-            details: { page: page + 1, status: res.status, error: res.error, url: searchUrl, queuedSoFar: primaryQueue.length },
-          });
-          break;
-        }
-
-        const foundIds = parseHhSearchHtml(res.body);
-        appendActivityLog({
-          category: 'hh',
-          level: foundIds.length > 0 ? 'info' : 'warn',
-          action: 'hh.search.page',
-          message: `Страница поиска hh.ru #${page + 1}: найдено ${foundIds.length} вакансий.`,
-          details: { page: page + 1, foundCount: foundIds.length, url: searchUrl },
-        });
-        if (foundIds.length === 0) {
-          if (page === 0) {
-            warningMessage =
-              'На странице поиска hh.ru не найдено ссылок на вакансии (возможно, по выбранному запросу и регионам нет выдачи). Попробуйте расширить регионы или вставить ссылки вручную.';
-          }
-          break;
-        }
-
-        for (const id of foundIds) {
-          if (primaryQueue.length >= limit) break;
-          if (!seenIds.has(id)) {
-            seenIds.add(id);
-            primaryQueue.push({ hhId: id, source: 'hh_search' });
-          }
-        }
-
-        if (primaryQueue.length >= limit) break;
-
-        const continued = await deps.sleep(1000, signal);
-        if (!continued) {
-          stopReason = 'stopped_by_user';
-          warningMessage = 'Сбор остановлен пользователем.';
-          break;
-        }
-      }
-
-      expectedPrimary =
-        stopReason === 'network_error'
-          ? Math.max(limit, primaryQueue.length, collectedPrimary)
-          : Math.max(primaryQueue.length, collectedPrimary);
-    }
-
-    const totalPlanned = primaryQueue.length + similarLimit;
-    if (activeJob) {
-      activeJob.total = Math.max(totalPlanned, expectedPrimary);
-      activeJob.failed = failedCount;
-    }
-
-    const collectedSeeds: Array<{ hhId: string; title: string }> = [];
-
-    // Phase 1: Fetch full details (description + ALL key skills) for primary vacancies.
-    // CRITICAL: If search pagination hit a captcha/block/rate_limit/user-stop, stop immediately (0 detail fetches).
-    // On an ordinary search-page network_error, still load already-found vacancies and report incomplete collection.
-    const canFetchPrimaryQueue =
-      !signal.aborted && (!stopReason || stopReason === 'network_error');
-
-    if (canFetchPrimaryQueue) {
-      for (let i = 0; i < primaryQueue.length; i += 1) {
-        if (signal.aborted) {
-          stopReason = 'stopped_by_user';
-          warningMessage = `Сбор остановлен пользователем после ${collectedPrimary} основных вакансий. Все собранные данные сохранены.`;
-          break;
-        }
-
-        const item = primaryQueue[i];
-        if (activeJob) {
-          activeJob.stage = `Обычный поиск: загрузка вакансии ${i + 1} из ${primaryQueue.length} (#${item.hhId})…`;
-          activeJob.total = primaryQueue.length + similarLimit;
-        }
-
-        const detail = await deps.fetchVacancyDetail(item.hhId, item.source, signal);
-        if (detail.block?.blocked) {
-          stopReason = detail.block.reason;
-          warningMessage = `${detail.block.message} Собрано ${collectedPrimary} основных вакансий.`;
-          appendActivityLog({
-            category: 'hh',
-            level: 'error',
-            action: 'hh.vacancy.blocked',
-            message: `Блокировка/капча при загрузке вакансии #${item.hhId}: ${detail.block.message}`,
-            details: { hhId: item.hhId, reason: detail.block.reason, collectedPrimary },
-          });
-          break;
-        }
-
-        if (detail.vacancy) {
-          persistCollectedVacancy(detail.vacancy);
-          collectedPrimary += 1;
-          collectedSeeds.push({ hhId: item.hhId, title: detail.vacancy.title });
-        } else {
-          failedCount += 1;
-          appendActivityLog({
-            category: 'hh',
-            level: 'warn',
-            action: 'hh.vacancy.failed',
-            message: `Не удалось загрузить или распарсить вакансию #${item.hhId}.`,
-            details: { hhId: item.hhId, error: detail.error },
-          });
-        }
-
-        if (activeJob) {
-          activeJob.completed = collectedPrimary + collectedSimilar;
-          activeJob.failed = failedCount;
-        }
-
-        if (i + 1 < primaryQueue.length) {
-          const continued = await deps.sleep(750, signal);
-          if (!continued) {
+      } else if (!signal.aborted) {
+        for (let i = 0; i < primaryQueue.length; i += 1) {
+          if (signal.aborted) {
             stopReason = 'stopped_by_user';
             warningMessage = `Сбор остановлен пользователем после ${collectedPrimary} основных вакансий. Все собранные данные сохранены.`;
             break;
           }
+          const item = primaryQueue[i];
+          const outcome = await loadPrimaryItem(
+            item,
+            `Загрузка по ссылкам: вакансия ${i + 1} из ${primaryQueue.length} (#${item.hhId})…`,
+          );
+          if (outcome === 'blocked') break;
+          if (i + 1 < primaryQueue.length) {
+            const continued = await deps.sleep(750, signal);
+            if (!continued) {
+              stopReason = 'stopped_by_user';
+              warningMessage = `Сбор остановлен пользователем после ${collectedPrimary} основных вакансий. Все собранные данные сохранены.`;
+              break;
+            }
+          }
         }
       }
+    } else {
+      // Search mode (single query or sequential multi-query batch up to 6 queries)
+      expectedPrimary = 0;
+      const estimatedTotal = searchEntries.reduce(
+        (acc, e) => acc + (e.selectedHhIds ? e.selectedHhIds.length : e.limit),
+        0,
+      );
+      if (activeJob) {
+        activeJob.total = Math.max(estimatedTotal + similarLimit, 1);
+      }
 
-      if (stopReason === 'network_error' && searchNetworkError && primaryQueue.length > 0) {
-        warningMessage = `Сбор неполный: на странице поиска hh.ru произошла сетевая ошибка (${searchNetworkError}). Загружено ${collectedPrimary} из ${primaryQueue.length} уже найденных вакансий.`;
+      const markRemainingSkipped = (fromIndex: number) => {
+        for (let j = fromIndex; j < queryProgress.length; j += 1) {
+          if (queryProgress[j].status === 'pending') {
+            queryProgress[j].status = 'skipped';
+          }
+        }
+        syncQueryProgressToJob();
+      };
+
+      for (let qIdx = 0; qIdx < searchEntries.length; qIdx += 1) {
+        const entry = searchEntries[qIdx];
+        const qp = queryProgress[qIdx];
+        const queryPrefix = isMultiQuery
+          ? `Запрос ${entry.index}/${searchEntries.length} «${entry.label}»`
+          : `Обычный поиск hh.ru`;
+
+        if (signal.aborted) {
+          stopReason = 'stopped_by_user';
+          warningMessage = `Сбор остановлен пользователем после ${collectedPrimary} основных вакансий. Все собранные данные сохранены.`;
+          qp.status = 'skipped';
+          markRemainingSkipped(qIdx + 1);
+          break;
+        }
+
+        const entryQueue: QueuedSeed[] = [];
+        let querySearchError: string | undefined;
+        let querySearchNetworkError = false;
+        let queryBlocked = false;
+
+        if (entry.selectedHhIds && entry.selectedHhIds.length > 0) {
+          let dupCount = 0;
+          for (const rawId of entry.selectedHhIds) {
+            const hhId = String(rawId).trim();
+            if (!/^\d{5,12}$/.test(hhId)) continue;
+            if (seenIds.has(hhId)) {
+              dupCount += 1;
+              continue;
+            }
+            seenIds.add(hhId);
+            entryQueue.push({
+              hhId,
+              source: 'hh_search',
+              searchQuery: entry.query,
+              searchExperience: entry.experienceLabel,
+              searchQueryLabel: entry.label,
+              searchQueryIndex: entry.index,
+            });
+          }
+          qp.foundCount = entryQueue.length;
+          qp.duplicatesSkipped = dupCount;
+          expectedPrimary += entryQueue.length;
+          syncQueryProgressToJob();
+        } else {
+          qp.status = 'searching';
+          syncQueryProgressToJob();
+          const maxPages = Math.min(5, Math.ceil(entry.limit / 20) + 1);
+          let dupCount = 0;
+
+          for (let page = 0; page < maxPages; page += 1) {
+            if (signal.aborted) {
+              stopReason = 'stopped_by_user';
+              warningMessage = 'Сбор остановлен пользователем. Уже найденные вакансии сохранены.';
+              break;
+            }
+
+            if (activeJob) {
+              activeJob.stage = `${queryPrefix} — страница ${page + 1}…`;
+            }
+
+            const searchUrl = buildHhSearchUrl({
+              query: entry.query,
+              areas: selectedAreas,
+              experience: entry.experience,
+              page,
+              itemsOnPage: 20,
+            });
+            const res = await deps.fetchSearchPage(searchUrl, signal);
+
+            if (res.block?.blocked) {
+              stopReason = res.block.reason;
+              warningMessage = `${res.block.message}${collectedPrimary > 0 ? ` Собрано ${collectedPrimary} основных вакансий.` : ''}`;
+              querySearchError = res.block.message;
+              queryBlocked = true;
+              appendActivityLog({
+                category: 'hh',
+                level: 'error',
+                action: 'hh.search.blocked',
+                message: `hh.ru ограничил доступ (${queryPrefix}, стр. ${page + 1}): ${res.block.message}`,
+                details: { query: entry.query, experience: entry.experience, page: page + 1, status: res.status, reason: res.block.reason, url: searchUrl },
+              });
+              break;
+            }
+
+            if (!res.ok) {
+              stopReason = 'network_error';
+              querySearchNetworkError = true;
+              searchNetworkError = String(res.error || res.status);
+              querySearchError = `Сетевая ошибка на стр. ${page + 1} (${searchNetworkError})`;
+              warningMessage = `hh.ru вернул сетевую ошибку (${queryPrefix}, стр. ${page + 1}: ${searchNetworkError}). Вы можете вставить ссылки или текст вакансий вручную.`;
+              appendActivityLog({
+                category: 'hh',
+                level: 'error',
+                action: 'hh.search.error',
+                message: `Ошибка HTTP при поиске hh.ru (${queryPrefix}, стр. ${page + 1}): ${searchNetworkError}`,
+                details: { query: entry.query, page: page + 1, status: res.status, error: res.error, url: searchUrl, queuedSoFar: entryQueue.length },
+              });
+              break;
+            }
+
+            const foundIds = parseHhSearchHtml(res.body);
+            appendActivityLog({
+              category: 'hh',
+              level: foundIds.length > 0 ? 'info' : 'warn',
+              action: 'hh.search.page',
+              message: `${queryPrefix}, стр. #${page + 1}: найдено ${foundIds.length} вакансий.`,
+              details: { query: entry.query, experience: entry.experience, page: page + 1, foundCount: foundIds.length, url: searchUrl },
+            });
+            if (foundIds.length === 0) {
+              if (page === 0 && !isMultiQuery) {
+                warningMessage =
+                  'На странице поиска hh.ru не найдено ссылок на вакансии (возможно, по выбранному запросу и регионам нет выдачи). Попробуйте расширить регионы или вставить ссылки вручную.';
+              }
+              break;
+            }
+
+            for (const id of foundIds) {
+              if (entryQueue.length >= entry.limit) break;
+              if (seenIds.has(id)) {
+                dupCount += 1;
+                continue;
+              }
+              seenIds.add(id);
+              entryQueue.push({
+                hhId: id,
+                source: 'hh_search',
+                searchQuery: entry.query,
+                searchExperience: entry.experienceLabel,
+                searchQueryLabel: entry.label,
+                searchQueryIndex: entry.index,
+              });
+            }
+
+            qp.foundCount = entryQueue.length;
+            qp.duplicatesSkipped = dupCount;
+            syncQueryProgressToJob();
+
+            if (entryQueue.length >= entry.limit) break;
+
+            const continued = await deps.sleep(1000, signal);
+            if (!continued) {
+              stopReason = 'stopped_by_user';
+              warningMessage = 'Сбор остановлен пользователем.';
+              break;
+            }
+          }
+
+          expectedPrimary += querySearchNetworkError
+            ? Math.max(entry.limit, entryQueue.length)
+            : entryQueue.length;
+        }
+
+        // CRITICAL: If search pagination hit a captcha/block/rate_limit/user-stop, stop immediately (0 detail fetches for this query).
+        if (queryBlocked || signal.aborted || stopReason === 'stopped_by_user') {
+          qp.status = queryBlocked ? 'error' : 'skipped';
+          qp.error = querySearchError;
+          markRemainingSkipped(qIdx + 1);
+          break;
+        }
+
+        totalPlannedPrimary += entryQueue.length;
+        const remainingPlanned = searchEntries
+          .slice(qIdx + 1)
+          .reduce((acc, e) => acc + (e.selectedHhIds ? e.selectedHhIds.length : e.limit), 0);
+        if (activeJob) {
+          activeJob.total = Math.max(totalPlannedPrimary + remainingPlanned + similarLimit, expectedPrimary + similarLimit);
+        }
+
+        if (entryQueue.length === 0) {
+          qp.status = querySearchNetworkError ? 'error' : 'done';
+          qp.error = querySearchError;
+          syncQueryProgressToJob();
+          continue;
+        }
+
+        qp.status = 'loading';
+        syncQueryProgressToJob();
+
+        let stoppedByBlockInQuery = false;
+        for (let i = 0; i < entryQueue.length; i += 1) {
+          if (signal.aborted) {
+            stopReason = 'stopped_by_user';
+            warningMessage = `Сбор остановлен пользователем после ${collectedPrimary} основных вакансий. Все собранные данные сохранены.`;
+            break;
+          }
+
+          const item = entryQueue[i];
+          const stageLabel = `${queryPrefix}: загрузка ${i + 1} из ${entryQueue.length} (#${item.hhId})…`;
+          const outcome = await loadPrimaryItem(item, stageLabel, qp);
+          if (outcome === 'blocked') {
+            stoppedByBlockInQuery = true;
+            qp.status = 'error';
+            qp.error = warningMessage;
+            break;
+          }
+
+          const hasMoreInBatch = i + 1 < entryQueue.length || qIdx + 1 < searchEntries.length;
+          if (hasMoreInBatch) {
+            const continued = await deps.sleep(750, signal);
+            if (!continued) {
+              stopReason = 'stopped_by_user';
+              warningMessage = `Сбор остановлен пользователем после ${collectedPrimary} основных вакансий. Все собранные данные сохранены.`;
+              break;
+            }
+          }
+        }
+
+        if (stoppedByBlockInQuery || stopReason === 'stopped_by_user') {
+          if (!stoppedByBlockInQuery && qp.status === 'loading') {
+            qp.status = 'skipped';
+          }
+          markRemainingSkipped(qIdx + 1);
+          break;
+        }
+
+        qp.status = querySearchNetworkError || qp.failedCount > 0 ? 'error' : 'done';
+        if (querySearchNetworkError) {
+          qp.error = querySearchError;
+        }
+        syncQueryProgressToJob();
+      }
+
+      if (stopReason === 'network_error' && searchNetworkError && totalPlannedPrimary > 0 && !isMultiQuery) {
+        warningMessage = `Сбор неполный: на странице поиска hh.ru произошла сетевая ошибка (${searchNetworkError}). Загружено ${collectedPrimary} из ${totalPlannedPrimary} уже найденных вакансий.`;
       }
     }
 
@@ -488,7 +865,15 @@ export async function runCollection(
       !signal.aborted &&
       collectedSeeds.length > 0
     ) {
-      const similarCandidates: Array<{ hhId: string; sourceId: string; sourceTitle: string }> = [];
+      const similarCandidates: Array<{
+        hhId: string;
+        sourceId: string;
+        sourceTitle: string;
+        searchQuery?: string;
+        searchExperience?: string;
+        searchQueryLabel?: string;
+        searchQueryIndex?: number;
+      }> = [];
 
       // Discover similar vacancy IDs from multiple primary seeds until we have enough candidates
       const maxSeedsToQuery = Math.min(collectedSeeds.length, Math.max(3, Math.ceil(similarLimit / 4)));
@@ -540,6 +925,10 @@ export async function runCollection(
               hhId: simId,
               sourceId: seed.hhId,
               sourceTitle: seed.title,
+              searchQuery: seed.searchQuery,
+              searchExperience: seed.searchExperience,
+              searchQueryLabel: seed.searchQueryLabel,
+              searchQueryIndex: seed.searchQueryIndex,
             });
           }
         }
@@ -557,7 +946,7 @@ export async function runCollection(
       if (!stopReason && !signal.aborted && similarCandidates.length > 0) {
         const finalTarget = collectedPrimary + similarCandidates.length;
         if (activeJob) {
-          activeJob.total = Math.max(finalTarget, primaryQueue.length + similarLimit);
+          activeJob.total = Math.max(finalTarget, totalPlannedPrimary + similarLimit);
         }
 
         for (let i = 0; i < similarCandidates.length; i += 1) {
@@ -587,7 +976,13 @@ export async function runCollection(
           }
 
           if (detail.vacancy) {
-            persistCollectedVacancy(detail.vacancy);
+            persistCollectedVacancy({
+              ...detail.vacancy,
+              searchQuery: cand.searchQuery ?? detail.vacancy.searchQuery,
+              searchExperience: cand.searchExperience ?? detail.vacancy.searchExperience,
+              searchQueryLabel: cand.searchQueryLabel ?? detail.vacancy.searchQueryLabel,
+              searchQueryIndex: cand.searchQueryIndex ?? detail.vacancy.searchQueryIndex,
+            });
             collectedSimilar += 1;
           } else {
             failedCount += 1;
@@ -610,6 +1005,19 @@ export async function runCollection(
       }
     }
 
+    // Commit staged replacement only if NOT aborted mid-run by captcha/block/rate_limit;
+    // on mid-run captcha/block/rate_limit, preserve old vacancies and merge newly fetched ones safely.
+    const abortedByAntiBot =
+      stopReason === 'captcha' || stopReason === 'blocked' || stopReason === 'rate_limit';
+    if (payload.replaceExisting && stagedReplacement.length > 0) {
+      if (abortedByAntiBot) {
+        deps.upsertVacancies(stagedReplacement);
+        warningMessage = `${warningMessage ? `${warningMessage} ` : ''}Предыдущая выборка сохранена полностью (новые ${stagedReplacement.length} вак. добавлены к ней).`;
+      } else {
+        deps.replaceVacancies(stagedReplacement);
+      }
+    }
+
     const totalCollected = collectedPrimary + collectedSimilar;
     const finalExpected = Math.max(expectedPrimary + similarLimit, totalCollected);
     const isStopped = stopReason === 'stopped_by_user';
@@ -628,12 +1036,20 @@ export async function runCollection(
     if (payload.includeSimilar) {
       summaryParts.push(`похожих: ${collectedSimilar}`);
     }
+    const perQuerySummary = isMultiQuery
+      ? ` По запросам: ${queryProgress
+          .map((qp) => {
+            const dupSuffix = qp.duplicatesSkipped > 0 ? `, дублей пропущено: ${qp.duplicatesSkipped}` : '';
+            return `«${qp.label}» — ${qp.collectedCount}${dupSuffix}`;
+          })
+          .join('; ')}.`
+      : '';
 
     const message =
       warningMessage ||
       (failedCount > 0
-        ? `Сбор завершён частично: загружено ${totalCollected} (${summaryParts.join(', ')}), не удалось загрузить ${failedCount}.`
-        : `Сбор завершён: загружено ${totalCollected} вакансий (${summaryParts.join(', ')}).`);
+        ? `Сбор завершён частично: загружено ${totalCollected} (${summaryParts.join(', ')}), не удалось загрузить ${failedCount}.${perQuerySummary}`
+        : `Сбор завершён: загружено ${totalCollected} вакансий (${summaryParts.join(', ')}).${perQuerySummary}`);
 
     deps.recordNotice({
       id: `notice-${Date.now()}`,
@@ -659,6 +1075,7 @@ export async function runCollection(
         failedCount,
         expected: finalExpected,
         areas: selectedAreas,
+        queryProgress: queryProgress.length > 0 ? queryProgress : undefined,
       },
     });
 
@@ -672,13 +1089,24 @@ export async function runCollection(
         failed: failedCount,
         reason: stopReason,
         warningMessage: isIncomplete ? message : undefined,
+        queryProgress: queryProgress.length > 0 ? queryProgress.map((qp) => ({ ...qp })) : undefined,
         startedAt,
         finishedAt: new Date().toISOString(),
       };
     }
 
-    return { collectedPrimary, collectedSimilar, failedCount, stopReason, warningMessage };
+    return {
+      collectedPrimary,
+      collectedSimilar,
+      failedCount,
+      stopReason,
+      warningMessage,
+      queryProgress: queryProgress.length > 0 ? queryProgress : undefined,
+    };
   } catch (err) {
+    if (payload.replaceExisting && stagedReplacement.length > 0) {
+      deps.upsertVacancies(stagedReplacement);
+    }
     const totalCollected = collectedPrimary + collectedSimilar;
     const isAbort = err instanceof Error && err.name === 'AbortError';
     const reason: IncompleteReason = isAbort ? 'stopped_by_user' : 'network_error';
@@ -697,7 +1125,7 @@ export async function runCollection(
       timestamp: new Date().toISOString(),
     });
 
-    if (activeJob) {
+    if (activeJob && activeAbortController?.signal === signal) {
       activeJob = {
         ...activeJob,
         status: isAbort ? 'stopped' : 'error',
@@ -712,7 +1140,9 @@ export async function runCollection(
 
     return { collectedPrimary, collectedSimilar, failedCount, stopReason: reason, warningMessage: msg };
   } finally {
-    activeAbortController = null;
+    if (activeAbortController?.signal === signal) {
+      activeAbortController = null;
+    }
   }
 }
 
@@ -755,7 +1185,7 @@ export function startAnalysisJob(payload: AnalyzeRequestPayload): {
     startedAt: new Date().toISOString(),
   };
 
-  void runAnalysis(targets.map((t) => t.id), payload, controller.signal);
+  void runAnalysis(targets.map((t) => t.id), payload, controller.signal, undefined, jobId);
 
   return { started: true, job: activeJob };
 }
@@ -765,6 +1195,7 @@ export async function runAnalysis(
   payload: AnalyzeRequestPayload,
   signal: AbortSignal,
   depsOverrides?: Partial<AnalysisRunnerDeps>,
+  expectedJobId?: string,
 ): Promise<{
   completed: number;
   failed: number;
@@ -782,7 +1213,13 @@ export async function runAnalysis(
     recordOutcome: depsOverrides?.recordOutcome ?? recordGeminiCallOutcome,
     recordNotice: depsOverrides?.recordNotice ?? recordAnalysisNotice,
     sleep: depsOverrides?.sleep ?? sleepWithAbort,
+    requestTimeoutMs: depsOverrides?.requestTimeoutMs ?? DEFAULT_AI_REQUEST_TIMEOUT_MS,
   };
+
+  const isOwnedJob = (): boolean =>
+    Boolean(activeJob && (!expectedJobId || activeJob.id === expectedJobId) && activeJob.status !== 'stopped');
+  const isAlreadyForceStopped = (): boolean =>
+    Boolean(expectedJobId && (!activeJob || activeJob.id !== expectedJobId || activeJob.status === 'stopped'));
 
   const model = resolveGeminiModel(payload.model);
   const provider = getProviderForModel(model);
@@ -790,6 +1227,7 @@ export async function runAnalysis(
   const batchSize = Math.max(1, Math.min(MAX_BATCH_ITEMS, Number(payload.batchSize) || 6));
   const delayMs = Math.max(1000, Math.min(20000, Number(payload.delayMs) || 4500));
   const forceReanalyze = Boolean(payload.forceReanalyze);
+  const timeoutSec = Math.max(1, Math.round(deps.requestTimeoutMs / 1000));
 
   let completed = 0;
   let failed = 0;
@@ -842,7 +1280,7 @@ export async function runAnalysis(
       }
     }
 
-    if (activeJob) {
+    if (isOwnedJob() && activeJob) {
       activeJob.completed = completed;
       activeJob.failed = failed;
       activeJob.fromCache = fromCache;
@@ -905,11 +1343,12 @@ export async function runAnalysis(
         }
 
         const batch = batches[bIdx];
-        if (activeJob) {
-          activeJob.stage = `Пакет ${bIdx + 1} из ${batches.length} (${batch.length} вак.) — запрос к ${providerLabel} (${model})…`;
+        if (isOwnedJob() && activeJob) {
+          activeJob.stage = `Пакет ${bIdx + 1} из ${batches.length} (${batch.length} вак.) — запрос к ${providerLabel} (${model}), таймаут ${timeoutSec} сек…`;
         }
 
         let batchMap: Map<string, Vacancy['extractedKeywords']> | null = null;
+        let batchDroppedMap: Map<string, string[]> | null = null;
         let batchFailedErrors: Map<string, unknown> | null = null;
         let batchPartialLastError: unknown;
         let lastErrInfo: ReturnType<typeof classifyGeminiError> | null = null;
@@ -930,20 +1369,25 @@ export async function runAnalysis(
               batch,
               signal,
               onSplit: (orig, leftSize, rightSize) => {
-                if (activeJob) {
+                if (isOwnedJob() && activeJob) {
                   activeJob.stage = `Ответ JSON оборван — делим пакет ${bIdx + 1} (${orig} вак.) на части ${leftSize} + ${rightSize} и повторяем…`;
                 }
                 appendActivityLog({
                   category: 'gemini',
                   level: 'warn',
                   action: 'gemini.batch.split_truncated_json',
-                  message: `Ответ Gemini пришёл оборванным (некорректный JSON) для пакета из ${orig} вак. Делим пополам (${leftSize} + ${rightSize}) и повторяем.`,
+                  message: `Ответ ${providerLabel} пришёл оборванным (некорректный JSON) для пакета из ${orig} вак. Делим пополам (${leftSize} + ${rightSize}) и повторяем.`,
                   details: { model, batchIndex: bIdx + 1, originalSize: orig, leftSize, rightSize },
                 });
               },
               runBatch: async (subBatch) => {
                 try {
-                  const res = await deps.runBatch(subBatch, model);
+                  const res = await runWithAbortAndTimeout({
+                    signal,
+                    timeoutMs: deps.requestTimeoutMs,
+                    providerLabel,
+                    task: (reqSignal) => deps.runBatch(subBatch, model, reqSignal, deps.requestTimeoutMs),
+                  });
                   subCallsRecorded += 1;
                   deps.recordOutcome({
                     model,
@@ -953,7 +1397,10 @@ export async function runAnalysis(
                   });
                   return res;
                 } catch (subErr) {
-                  // Count failed API call (including truncated JSON responses that hit Gemini)
+                  if (isAbortError(subErr)) {
+                    throw subErr;
+                  }
+                  // Count failed API call (including truncated JSON responses and timeouts that hit the provider)
                   const classifiedSub = classifyGeminiError(subErr);
                   subCallsRecorded += 1;
                   deps.recordOutcome({
@@ -970,6 +1417,7 @@ export async function runAnalysis(
 
             const durationMs = Date.now() - reqStartedAt;
             batchMap = batchResult.resultsByVacancyId;
+            batchDroppedMap = batchResult.droppedByVacancyId ?? null;
             batchFailedErrors = batchResult.failedVacancyErrors;
             batchPartialLastError = batchResult.lastError;
             appendActivityLog({
@@ -995,7 +1443,7 @@ export async function runAnalysis(
             lastErrInfo = null;
             break;
           } catch (err) {
-            if (err instanceof Error && err.name === 'AbortError') {
+            if (isAbortError(err) || signal.aborted) {
               stopReason = 'stopped_by_user';
               break;
             }
@@ -1041,7 +1489,7 @@ export async function runAnalysis(
               : lastErrInfo.retryAfterSec
                 ? Math.min(65000, Math.max(5000, (lastErrInfo.retryAfterSec + 2) * 1000))
                 : (attempt + 1) * 7500;
-            if (activeJob) {
+            if (isOwnedJob() && activeJob) {
               const waitSec = Math.round(backoffMs / 1000);
               activeJob.stage = is503
                 ? `Ошибка 503 на пакете ${bIdx + 1}/${batches.length} — ждём ${waitSec} сек перед попыткой ${attempt + 2} из ${GEMINI_BATCH_MAX_ATTEMPTS}…`
@@ -1073,7 +1521,7 @@ export async function runAnalysis(
           deps.saveWs(ws);
           failed += batch.length;
 
-          if (activeJob) {
+          if (isOwnedJob() && activeJob) {
             activeJob.failed = failed;
           }
 
@@ -1123,7 +1571,10 @@ export async function runAnalysis(
 
             if (extracted && extracted.length > 0) {
               const isTruncated = v.description.length > MAX_DESCRIPTION_CHARS;
+              const droppedTerms = batchDroppedMap?.get(v.id) ?? [];
               found.extractedKeywords = extracted;
+              found.droppedHallucinatedCount = droppedTerms.length;
+              found.droppedHallucinatedTerms = droppedTerms.slice(0, 30);
               found.analysisStatus = 'done';
               found.analysisError = undefined;
               found.analyzedAt = new Date().toISOString();
@@ -1132,6 +1583,18 @@ export async function runAnalysis(
               found.truncatedFromChars = isTruncated ? v.description.length : undefined;
               found.fromCache = false;
               deps.setCached(computeDescriptionHash(v.description, model), model, extracted);
+              appendActivityLog({
+                category: 'gemini',
+                level: 'info',
+                action: 'gemini.grounding.checked',
+                message: `Проверка по тексту («${found.title}»): отброшено выдуманных ИИ слов — ${droppedTerms.length}.`,
+                details: {
+                  vacancyId: found.id,
+                  title: found.title,
+                  droppedCount: droppedTerms.length,
+                  droppedTerms: droppedTerms.slice(0, 20),
+                },
+              });
               completed += 1;
             } else {
               const partErr = batchFailedErrors?.get(v.id);
@@ -1145,7 +1608,7 @@ export async function runAnalysis(
           }
           deps.saveWs(ws);
 
-          if (activeJob) {
+          if (isOwnedJob() && activeJob) {
             activeJob.completed = completed;
             activeJob.failed = failed;
           }
@@ -1168,7 +1631,7 @@ export async function runAnalysis(
             }
             if (partialClassified.reason === 'ai_quota' && partialClassified.retryable && bIdx + 1 < batches.length) {
               const cooldownMs = Math.min(65000, Math.max(delayMs, ((partialClassified.retryAfterSec ?? 15) + 2) * 1000));
-              if (activeJob) {
+              if (isOwnedJob() && activeJob) {
                 activeJob.stage = `Пауза ${Math.round(cooldownMs / 1000)} сек после минутного лимита ${providerLabel} перед следующим пакетом…`;
               }
               const continued = await deps.sleep(cooldownMs, signal);
@@ -1184,8 +1647,8 @@ export async function runAnalysis(
 
         // Respect free-tier rate-limit pause between batches
         if (bIdx + 1 < batches.length && !signal.aborted) {
-          if (activeJob) {
-            activeJob.stage = `Пауза ${(delayMs / 1000).toFixed(1)} сек между пакетами (защита лимита Gemini API)…`;
+          if (isOwnedJob() && activeJob) {
+            activeJob.stage = `Пауза ${(delayMs / 1000).toFixed(1)} сек между пакетами (защита лимита ${providerLabel} API)…`;
           }
           const continued = await deps.sleep(delayMs, signal);
           if (!continued) {
@@ -1201,7 +1664,13 @@ export async function runAnalysis(
       }
     }
 
+    const wsFinal = deps.loadWs();
+    const workspaceTotal = wsFinal.vacancies.length;
+    const workspaceDone = wsFinal.vacancies.filter((v) => v.analysisStatus === 'done').length;
+
     const total = targetIds.length;
+    const noticeTotal = workspaceTotal > 0 ? workspaceTotal : total;
+    const noticeDone = workspaceTotal > 0 ? workspaceDone : completed;
     const isStopped = stopReason === 'stopped_by_user';
     const isIncomplete = Boolean(stopReason) || failed > 0 || completed < total;
 
@@ -1216,8 +1685,12 @@ export async function runAnalysis(
     const message =
       warningMessage ||
       (failed > 0
-        ? `ИИ-разбор завершён частично: разобрано ${completed} из ${total}, ошибок — ${failed} (из кэша: ${fromCache}).`
-        : `ИИ-разбор завершён: разобрано ${completed} из ${total} вакансий (из кэша: ${fromCache}).`);
+        ? `ИИ-разбор завершён частично: разобрано ${noticeDone} из ${noticeTotal} вакансий, ошибок в запуске — ${failed} (из кэша: ${fromCache}).`
+        : `ИИ-разбор завершён: разобрано ${noticeDone} из ${noticeTotal} вакансий (из кэша: ${fromCache}).`);
+
+    if (isAlreadyForceStopped()) {
+      return { completed, failed, fromCache, stopReason: stopReason ?? 'stopped_by_user', warningMessage };
+    }
 
     deps.recordNotice({
       id: `notice-${Date.now()}`,
@@ -1225,8 +1698,8 @@ export async function runAnalysis(
       status,
       reason: stopReason || (failed > 0 ? 'ai_error' : undefined),
       message,
-      completedCount: completed,
-      expectedCount: total,
+      completedCount: noticeDone,
+      expectedCount: noticeTotal,
       timestamp: new Date().toISOString(),
     });
 
@@ -1246,7 +1719,7 @@ export async function runAnalysis(
       },
     });
 
-    if (activeJob) {
+    if (isOwnedJob() && activeJob) {
       activeJob = {
         ...activeJob,
         status,
@@ -1263,6 +1736,8 @@ export async function runAnalysis(
 
     return { completed, failed, fromCache, stopReason, warningMessage };
   } finally {
-    activeAbortController = null;
+    if (activeAbortController?.signal === signal) {
+      activeAbortController = null;
+    }
   }
 }

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { sanitizeExtractedKeywords } from '../shared/analytics';
 import { extractConversationalAtsKeywords } from '../shared/atsKeywords';
+import { groundAndVerifyVacancyKeywords } from '../shared/grounding';
 import {
   CURRENT_PROMPT_VERSION,
   MAX_BATCH_CHARS,
@@ -28,6 +29,13 @@ import {
   callGroqChatCompletion,
   isGroqConfigured,
 } from './groqAnalyzer';
+import {
+  DEFAULT_AI_REQUEST_TIMEOUT_MS,
+  DEFAULT_PROBE_TIMEOUT_MS,
+  isAbortError,
+  isRequestTimeoutError,
+  runWithAbortAndTimeout,
+} from './requestControl';
 
 export const PROMPT_VERSION = CURRENT_PROMPT_VERSION;
 export const DEFAULT_GEMINI_MODEL: AllowedGeminiModel = 'gemini-4-hydrogen';
@@ -126,6 +134,7 @@ function getGeminiClient(): GoogleGenAI {
 
 export interface BatchExtractionResult {
   resultsByVacancyId: Map<string, ExtractedKeyword[]>;
+  droppedByVacancyId?: Map<string, string[]>;
   totalTokens: number;
 }
 
@@ -306,6 +315,20 @@ export function classifyGeminiError(err: unknown): ClassifiedGeminiError {
 
   const detailSuffix = buildCompactDiagnosticSuffix(parsed, isGroq);
   const providerWord = isGroq ? 'Groq' : 'Gemini';
+
+  if (isRequestTimeoutError(err)) {
+    const sec = Math.max(1, Math.round(err.timeoutMs / 1000));
+    const timeoutProvider = err.providerLabel === 'Groq' ? 'Groq' : providerWord;
+    return {
+      reason: 'ai_error',
+      health: 'error',
+      message: `Превышено время ожидания ответа от ${timeoutProvider} API (${sec} сек). Запрос отменён автоматически — попробуйте уменьшить размер пакета (1–3 вак.), сменить модель или нажать «Повторить неудачные».`,
+      rawDetail: parsed.rawClean,
+      httpStatus: 504,
+      apiStatus: 'DEADLINE_EXCEEDED',
+      retryable: false,
+    };
+  }
 
   if (
     fullText.includes('user location is not supported') ||
@@ -665,7 +688,10 @@ export function estimateAnalysisForVacancies(params: {
  * Sends a single minimal request to check whether a model currently accepts calls on this key.
  * Only called explicitly when the user clicks "Проверить (1 запрос)".
  */
-export async function probeGeminiModel(model: AllowedGeminiModel): Promise<{
+export async function probeGeminiModel(
+  model: AllowedGeminiModel,
+  options?: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<{
   ok: boolean;
   health: GeminiModelHealth;
   quotaScope?: GeminiQuotaScope;
@@ -678,6 +704,7 @@ export async function probeGeminiModel(model: AllowedGeminiModel): Promise<{
   totalTokens: number;
   consumeRequest: boolean;
 }> {
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
   if (getProviderForModel(model) === 'groq') {
     if (!isGroqConfigured()) {
       return {
@@ -693,6 +720,8 @@ export async function probeGeminiModel(model: AllowedGeminiModel): Promise<{
         model,
         messages: [{ role: 'user', content: 'Ответь ровно одним словом: ОК' }],
         maxCompletionTokens: 24,
+        signal: options?.signal,
+        timeoutMs,
       });
       return {
         ok: true,
@@ -731,14 +760,21 @@ export async function probeGeminiModel(model: AllowedGeminiModel): Promise<{
 
   const ai = getGeminiClient();
   try {
-    const response = await ai.models.generateContent({
-      model,
-      contents: 'Ответь ровно одним словом: ОК',
-      config: {
-        ...(model === 'gemini-4-hydrogen'
-          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-          : {}),
-      },
+    const response = await runWithAbortAndTimeout({
+      signal: options?.signal,
+      timeoutMs,
+      providerLabel: 'Gemini',
+      task: (reqSignal) =>
+        ai.models.generateContent({
+          model,
+          contents: 'Ответь ровно одним словом: ОК',
+          config: {
+            abortSignal: reqSignal,
+            ...(model === 'gemini-4-hydrogen'
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
+          },
+        }),
     });
     const totalTokens = response.usageMetadata?.totalTokenCount ?? 0;
     return {
@@ -766,20 +802,21 @@ export async function probeGeminiModel(model: AllowedGeminiModel): Promise<{
   }
 }
 
-export const EXTRACTION_SYSTEM_INSTRUCTION = `Ты — аналитик рынка труда в России. Извлеки ВСЕ ключевые требования, технологии, задачи, предметную область и личные качества из каждого описания вакансии.
+export const EXTRACTION_SYSTEM_INSTRUCTION = `Ты — аналитик рынка труда. Извлеки ключевые требования, технологии, задачи, предметную область, личные качества и условия работы, которые явно присутствуют в тексте каждого описания вакансии.
 
 Строгие правила:
-1. В поле "term" указывай СТРОГО ОДНО ключевое слово или одну короткую фразу (1–4 слова). НИКОГДА не склеивай несколько навыков через запятую или слэш в одном элементе (вместо "Docker, Kubernetes" верни два отдельных элемента; допустимы только неделимые термины вроде "CI/CD", "UI/UX", "TCP/IP").
-2. Сохраняй точные названия технологий (Java, JavaScript, TypeScript, C#, C++, PostgreSQL, React и т.д.). Не сокращай "JavaScript" до "Java".
+1. Возвращай только слова и фразы, которые есть в тексте вакансии, ничего не добавляй от себя и не додумывай подразумеваемые навыки.
+2. В поле "term" указывай СТРОГО ОДНО ключевое слово или одну короткую фразу (1–4 слова). Не склеивай разные термины через запятую, точку с запятой или слэш в одном элементе. Сохраняй точные названия из текста, не сокращай составные названия.
 3. Каждому элементу назначь ровно одну группу "group":
-   - "technologies": языки программирования, фреймворки, библиотеки, БД, брокеры, инструменты, протоколы, методологии разработки.
-   - "tasks": конкретные обязанности, процессы, зоны ответственности (например: "Код-ревью", "Оптимизация производительности", "Написание unit-тестов", "Проектирование архитектуры").
-   - "domain": предметная область, индустрия, тип продукта (например: "Финтех", "E-commerce", "B2B SaaS", "Высоконагруженные системы", "Логистика").
-   - "soft_skills": личные качества и навыки взаимодействия (например: "Самостоятельность", "Работа в команде", "Менторство", "Системное мышление").
+   - "technologies": языки программирования, фреймворки, библиотеки, СУБД, брокеры, инструменты, протоколы, сервисы и методологии разработки из текста.
+   - "tasks": конкретные обязанности, процессы, действия и зоны ответственности из текста. Общие существительные без самостоятельного смысла извлекай только вместе с объектом или уточнением из текста.
+   - "domain": предметная область, индустрия, тип продукта, характеристики нагрузки и измеримые показатели из текста.
+   - "soft_skills": личные качества и навыки командного взаимодействия из текста.
+   - "conditions": формат и условия работы, график, отпуск, льготы и социальный пакет из текста.
 4. Каждому элементу назначь уровень "level":
-   - "required": обязательное требование или основная задача.
-   - "plus": указано как "будет плюсом", "желательно", "преимущество", "приветствуется".
-5. ДОПОЛНЕНИЕ ДЛЯ ATS-ФИЛЬТРОВ И РЕЗЮМЕ (не убирай обычные термины из п.1–4, а дополни их): обязательно извлекай также короткие рабочие и разговорные ключевики (1–2 слова), метрики и живые формулировки, реально встречающиеся в тексте вакансии, по которым резюме проверяют HR и нейросети (например: "метрики", "аналитика", "гипотезы", "показатели", "инциденты", "релизы", "деплой", "мониторинг", "логи", "бэкапы", "прод", "легаси", "техдолг", "фичи", "багфиксинг", "дежурства", "соцсети", "KPI", "SLA", "ROI"). Общие слова вроде "поддержка", "анализ", "нагрузка", "безопасность", "оптимизация" добавляй ТОЛЬКО вместе с объектом (например: "поддержка пользователей", "анализ логов", "оптимизация запросов", "безопасность данных", "высокая нагрузка"), а не отдельным словом. Не выдумывай слова, которых нет в описании.
+   - "required": основное требование или обязанность.
+   - "plus": ТОЛЬКО если слово находится в разделе или с явной пометкой необязательности ("будет плюсом", "будет преимуществом", "желательно", "приветствуется"). Если все упоминания стоят в разделах обязанностей или обязательных требований — ставь "required".
+5. Не выдумывай слова, которых нет в исходном описании, и не переноси примеры или термины из инструкции.
 6. Верни JSON с результатом для каждого переданного vacancyId.`;
 
 /**
@@ -788,12 +825,16 @@ export const EXTRACTION_SYSTEM_INSTRUCTION = `Ты — аналитик рынк
 export async function analyzeVacancyBatch(
   vacancies: Vacancy[],
   model: AllowedGeminiModel = DEFAULT_GEMINI_MODEL,
+  signal?: AbortSignal,
+  timeoutMs = DEFAULT_AI_REQUEST_TIMEOUT_MS,
 ): Promise<BatchExtractionResult> {
   if (getProviderForModel(model) === 'groq') {
     return analyzeVacancyBatchWithGroq({
       vacancies,
       model,
       systemInstruction: EXTRACTION_SYSTEM_INSTRUCTION,
+      signal,
+      timeoutMs,
     });
   }
 
@@ -813,50 +854,57 @@ export async function analyzeVacancyBatch(
 
   const systemInstruction = EXTRACTION_SYSTEM_INSTRUCTION;
 
-  const response = await ai.models.generateContent({
-    model,
-    contents: payloadText,
-    config: {
-      systemInstruction,
-      ...(model === 'gemini-4-hydrogen'
-        ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-        : {}),
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.ARRAY,
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            vacancyId: {
-              type: Type.STRING,
-              description: 'Идентификатор вакансии из входных данных',
-            },
-            keywords: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  term: {
-                    type: Type.STRING,
-                    description: 'Ровно одно ключевое слово или короткая фраза',
-                  },
-                  group: {
-                    type: Type.STRING,
-                    enum: ['technologies', 'tasks', 'domain', 'soft_skills'],
-                  },
-                  level: {
-                    type: Type.STRING,
-                    enum: ['required', 'plus'],
+  const response = await runWithAbortAndTimeout({
+    signal,
+    timeoutMs,
+    providerLabel: 'Gemini',
+    task: (reqSignal) =>
+      ai.models.generateContent({
+        model,
+        contents: payloadText,
+        config: {
+          abortSignal: reqSignal,
+          systemInstruction,
+          ...(model === 'gemini-4-hydrogen'
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                vacancyId: {
+                  type: Type.STRING,
+                  description: 'Идентификатор вакансии из входных данных',
+                },
+                keywords: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      term: {
+                        type: Type.STRING,
+                        description: 'Ровно одно ключевое слово или короткая фраза',
+                      },
+                      group: {
+                        type: Type.STRING,
+                        enum: ['technologies', 'tasks', 'domain', 'soft_skills', 'conditions'],
+                      },
+                      level: {
+                        type: Type.STRING,
+                        enum: ['required', 'plus'],
+                      },
+                    },
+                    required: ['term', 'group', 'level'],
                   },
                 },
-                required: ['term', 'group', 'level'],
               },
+              required: ['vacancyId', 'keywords'],
             },
           },
-          required: ['vacancyId', 'keywords'],
         },
-      },
-    },
+      }),
   });
 
   const rawText = (response.text ?? '').trim();
@@ -879,20 +927,27 @@ export async function analyzeVacancyBatch(
 
   const descriptionById = new Map(vacancies.map((v) => [v.id, v.description]));
   const map = new Map<string, ExtractedKeyword[]>();
+  const droppedByVacancyId = new Map<string, string[]>();
   for (const item of parsed as Array<{ vacancyId?: string; keywords?: ExtractedKeyword[] }>) {
     if (item && typeof item.vacancyId === 'string' && Array.isArray(item.keywords)) {
       const sanitizedAi = sanitizeExtractedKeywords(item.keywords);
-      const existingNorms = new Set(sanitizedAi.map((k) => normalizeText(k.term)));
       const description = descriptionById.get(item.vacancyId) ?? '';
-      const atsExtras = extractConversationalAtsKeywords(description).filter(
-        (k) => !existingNorms.has(normalizeText(k.term)),
-      );
-      map.set(item.vacancyId, sanitizeExtractedKeywords([...sanitizedAi, ...atsExtras]));
+      const atsKeywords = extractConversationalAtsKeywords(description);
+      const grounded = groundAndVerifyVacancyKeywords({
+        aiKeywords: sanitizedAi,
+        atsKeywords,
+        description,
+      });
+      map.set(item.vacancyId, grounded.keywords);
+      if (grounded.droppedTerms.length > 0) {
+        droppedByVacancyId.set(item.vacancyId, grounded.droppedTerms);
+      }
     }
   }
 
   return {
     resultsByVacancyId: map,
+    droppedByVacancyId,
     totalTokens: response.usageMetadata?.totalTokenCount ?? 0,
   };
 }
@@ -905,7 +960,7 @@ export interface SplitRecoveryResult extends BatchExtractionResult {
 
 function isFatalBatchStopError(err: unknown): boolean {
   if (!err) return false;
-  if (err instanceof Error && err.name === 'AbortError') return true;
+  if (isAbortError(err)) return true;
   const classified = classifyGeminiError(err);
   return (
     classified.reason === 'ai_location_blocked' ||
@@ -943,6 +998,7 @@ export async function executeBatchWithSplitRecovery(params: {
       onSplit?.(batch.length, left.length, right.length, err);
 
       const merged = new Map<string, ExtractedKeyword[]>();
+      const mergedDropped = new Map<string, string[]>();
       const failedVacancyErrors = new Map<string, unknown>();
       let totalTokens = 0;
       let splitCount = 1;
@@ -958,6 +1014,11 @@ export async function executeBatchWithSplitRecovery(params: {
         });
         for (const [id, kw] of leftRes.resultsByVacancyId.entries()) {
           merged.set(id, kw);
+        }
+        if (leftRes.droppedByVacancyId) {
+          for (const [id, dropped] of leftRes.droppedByVacancyId.entries()) {
+            mergedDropped.set(id, dropped);
+          }
         }
         for (const [id, subErr] of leftRes.failedVacancyErrors.entries()) {
           failedVacancyErrors.set(id, subErr);
@@ -1001,6 +1062,11 @@ export async function executeBatchWithSplitRecovery(params: {
             for (const [id, kw] of rightRes.resultsByVacancyId.entries()) {
               merged.set(id, kw);
             }
+            if (rightRes.droppedByVacancyId) {
+              for (const [id, dropped] of rightRes.droppedByVacancyId.entries()) {
+                mergedDropped.set(id, dropped);
+              }
+            }
             for (const [id, subErr] of rightRes.failedVacancyErrors.entries()) {
               failedVacancyErrors.set(id, subErr);
             }
@@ -1022,6 +1088,7 @@ export async function executeBatchWithSplitRecovery(params: {
       if (merged.size > 0) {
         return {
           resultsByVacancyId: merged,
+          droppedByVacancyId: mergedDropped,
           totalTokens,
           splitCount,
           failedVacancyErrors,

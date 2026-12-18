@@ -1,8 +1,12 @@
 import { sanitizeExtractedKeywords } from '../shared/analytics';
 import { extractConversationalAtsKeywords } from '../shared/atsKeywords';
 import { MAX_DESCRIPTION_CHARS } from '../shared/constants';
-import { normalizeText } from '../shared/matcher';
+import { groundAndVerifyVacancyKeywords } from '../shared/grounding';
 import type { AllowedGeminiModel, ExtractedKeyword, Vacancy } from '../shared/types';
+import {
+  DEFAULT_AI_REQUEST_TIMEOUT_MS,
+  runWithAbortAndTimeout,
+} from './requestControl';
 
 export const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
 
@@ -76,7 +80,7 @@ export function buildGroqSystemInstruction(baseInstruction: string): string {
       "keywords": [
         {
           "term": "Ровно одно ключевое слово или короткая фраза",
-          "group": "technologies | tasks | domain | soft_skills",
+          "group": "technologies | tasks | domain | soft_skills | conditions",
           "level": "required | plus"
         }
       ]
@@ -258,9 +262,12 @@ export async function callGroqChatCompletion(params: {
   reasoningEffort?: 'none' | 'low' | 'medium' | 'high';
   fetchImpl?: typeof fetch;
   apiKey?: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }): Promise<{ content: string; finishReason?: string; totalTokens: number }> {
   const key = params.apiKey ?? getGroqApiKey();
   const fetchFn = params.fetchImpl ?? fetch;
+  const timeoutMs = params.timeoutMs ?? DEFAULT_AI_REQUEST_TIMEOUT_MS;
 
   const body: Record<string, unknown> = {
     model: params.model,
@@ -278,33 +285,41 @@ export async function callGroqChatCompletion(params: {
     body.max_completion_tokens = params.maxCompletionTokens;
   }
 
-  const res = await fetchFn(GROQ_API_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${key}`,
+  return runWithAbortAndTimeout({
+    signal: params.signal,
+    timeoutMs,
+    providerLabel: 'Groq',
+    task: async (reqSignal) => {
+      const res = await fetchFn(GROQ_API_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${key}`,
+        },
+        body: JSON.stringify(body),
+        signal: reqSignal,
+      });
+
+      if (!res.ok) {
+        throw await parseGroqHttpError(res);
+      }
+
+      const data = (await res.json()) as {
+        choices?: Array<{
+          finish_reason?: string;
+          message?: { content?: string | null };
+        }>;
+        usage?: { total_tokens?: number };
+      };
+
+      const firstChoice = data.choices?.[0];
+      return {
+        content: typeof firstChoice?.message?.content === 'string' ? firstChoice.message.content : '',
+        finishReason: firstChoice?.finish_reason,
+        totalTokens: typeof data.usage?.total_tokens === 'number' ? data.usage.total_tokens : 0,
+      };
     },
-    body: JSON.stringify(body),
   });
-
-  if (!res.ok) {
-    throw await parseGroqHttpError(res);
-  }
-
-  const data = (await res.json()) as {
-    choices?: Array<{
-      finish_reason?: string;
-      message?: { content?: string | null };
-    }>;
-    usage?: { total_tokens?: number };
-  };
-
-  const firstChoice = data.choices?.[0];
-  return {
-    content: typeof firstChoice?.message?.content === 'string' ? firstChoice.message.content : '',
-    finishReason: firstChoice?.finish_reason,
-    totalTokens: typeof data.usage?.total_tokens === 'number' ? data.usage.total_tokens : 0,
-  };
 }
 
 export async function analyzeVacancyBatchWithGroq(params: {
@@ -313,8 +328,14 @@ export async function analyzeVacancyBatchWithGroq(params: {
   systemInstruction: string;
   fetchImpl?: typeof fetch;
   apiKey?: string;
-}): Promise<{ resultsByVacancyId: Map<string, ExtractedKeyword[]>; totalTokens: number }> {
-  const { vacancies, model, systemInstruction, fetchImpl, apiKey } = params;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}): Promise<{
+  resultsByVacancyId: Map<string, ExtractedKeyword[]>;
+  droppedByVacancyId: Map<string, string[]>;
+  totalTokens: number;
+}> {
+  const { vacancies, model, systemInstruction, fetchImpl, apiKey, signal, timeoutMs } = params;
 
   const payloadText = vacancies
     .map((v, idx) => {
@@ -345,6 +366,8 @@ export async function analyzeVacancyBatchWithGroq(params: {
       maxCompletionTokens: 4096,
       fetchImpl,
       apiKey,
+      signal,
+      timeoutMs,
     });
   } catch (err) {
     if (isGroqJsonValidationError(err)) {
@@ -361,6 +384,8 @@ export async function analyzeVacancyBatchWithGroq(params: {
         maxCompletionTokens: 4096,
         fetchImpl,
         apiKey,
+        signal,
+        timeoutMs,
       });
     } else {
       throw err;
@@ -385,20 +410,27 @@ export async function analyzeVacancyBatchWithGroq(params: {
 
   const descriptionById = new Map(vacancies.map((v) => [v.id, v.description]));
   const map = new Map<string, ExtractedKeyword[]>();
+  const droppedByVacancyId = new Map<string, string[]>();
   for (const item of parsedItems) {
     if (item && typeof item.vacancyId === 'string' && Array.isArray(item.keywords)) {
       const sanitizedAi = sanitizeExtractedKeywords(item.keywords);
-      const existingNorms = new Set(sanitizedAi.map((k) => normalizeText(k.term)));
       const description = descriptionById.get(item.vacancyId) ?? '';
-      const atsExtras = extractConversationalAtsKeywords(description).filter(
-        (k) => !existingNorms.has(normalizeText(k.term)),
-      );
-      map.set(item.vacancyId, sanitizeExtractedKeywords([...sanitizedAi, ...atsExtras]));
+      const atsKeywords = extractConversationalAtsKeywords(description);
+      const grounded = groundAndVerifyVacancyKeywords({
+        aiKeywords: sanitizedAi,
+        atsKeywords,
+        description,
+      });
+      map.set(item.vacancyId, grounded.keywords);
+      if (grounded.droppedTerms.length > 0) {
+        droppedByVacancyId.set(item.vacancyId, grounded.droppedTerms);
+      }
     }
   }
 
   return {
     resultsByVacancyId: map,
+    droppedByVacancyId,
     totalTokens: completion.totalTokens,
   };
 }

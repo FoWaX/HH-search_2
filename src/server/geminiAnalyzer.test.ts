@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  EXTRACTION_SYSTEM_INSTRUCTION,
   PROMPT_VERSION,
   TruncatedJsonResponseError,
   buildAnalysisBatches,
@@ -10,7 +11,11 @@ import {
   executeBatchWithSplitRecovery,
   prepareDescriptionForPrompt,
 } from './geminiAnalyzer';
-import type { GeminiModelUsageState, Vacancy } from '../shared/types';
+import {
+  groundAndVerifyVacancyKeywords,
+  verifyTermLevelInDescription,
+} from '../shared/grounding';
+import type { ExtractedKeyword, GeminiModelUsageState, Vacancy } from '../shared/types';
 
 function makeVacancy(id: string, description: string): Vacancy {
   return {
@@ -164,9 +169,9 @@ test('classifyGeminiError distinguishes per-minute free_tier_requests 429 from d
   assert.equal(overloadedErr.retryable, true);
 });
 
-test('Item 1 & Item 2: PROMPT_VERSION is bumped to v3 and descriptions up to 18000 chars are not truncated', () => {
-  assert.notEqual(PROMPT_VERSION, 'v1-ru-atomic-4groups');
-  assert.equal(PROMPT_VERSION, 'v3-ru-atomic-ats-4groups');
+test('Item 1 & Item 2 & Item 4: PROMPT_VERSION is bumped to v4 and descriptions up to 18000 chars are not truncated', () => {
+  assert.notEqual(PROMPT_VERSION, 'v3-ru-atomic-ats-4groups');
+  assert.equal(PROMPT_VERSION, 'v4-ru-atomic-grounded-5groups');
 
   const text10k = 'A'.repeat(10000);
   const prep10k = prepareDescriptionForPrompt(text10k);
@@ -294,6 +299,134 @@ test('executeBatchWithSplitRecovery saves results of the successful half even if
   assert.deepEqual(Array.from(partialRightOk.resultsByVacancyId.keys()), ['v2']);
   assert.deepEqual(Array.from(partialRightOk.failedVacancyErrors.keys()), ['v1']);
   assert.equal(partialRightOk.totalTokens, 120);
+});
+
+test('Item 1: EXTRACTION_SYSTEM_INSTRUCTION excludes copyable example words and mandates strict text grounding', () => {
+  const lowerPrompt = EXTRACTION_SYSTEM_INSTRUCTION.toLowerCase();
+  assert.equal(
+    lowerPrompt.includes('возвращай только слова и фразы, которые есть в тексте вакансии, ничего не добавляй от себя'),
+    true,
+  );
+  for (const forbiddenExample of [
+    'деплой',
+    'мониторинг',
+    'логи',
+    'техдолг',
+    'фичи',
+    'багфиксинг',
+    'kpi',
+    'sla',
+    'roi',
+  ]) {
+    const wordRe = new RegExp(`(?<![a-zа-яё])${forbiddenExample}(?![a-zа-яё])`, 'i');
+    assert.equal(
+      wordRe.test(lowerPrompt),
+      false,
+      `Prompt must NOT contain copyable example word "${forbiddenExample}"`,
+    );
+  }
+});
+
+test('Item 2 & Item 3: grounding verifies stems/EN-RU equivalents, drops hallucinations, and assigns plus only inside plus sections', () => {
+  const description = [
+    'Обязанности:',
+    '• Настройка deploy-пайплайнов и разбор logs приложений.',
+    '• Развитие архитектуры и оптимизация запросов.',
+    '',
+    'Будет плюсом:',
+    '• Знание Kubernetes.',
+  ].join('\n');
+
+  const rawKeywords: ExtractedKeyword[] = [
+    { term: 'деплой', group: 'tasks', level: 'plus' },
+    { term: 'логи', group: 'tasks', level: 'required' },
+    { term: 'Kubernetes', group: 'technologies', level: 'required' },
+    { term: 'багфиксинг', group: 'tasks', level: 'required' },
+    { term: 'техдолг', group: 'tasks', level: 'plus' },
+  ];
+
+  const grounded = groundAndVerifyVacancyKeywords({
+    aiKeywords: rawKeywords,
+    atsKeywords: [],
+    description,
+  });
+  assert.deepEqual(grounded.droppedTerms.sort(), ['багфиксинг', 'техдолг']);
+
+  const byTerm = new Map(grounded.keywords.map((k) => [k.term.toLowerCase(), k]));
+  assert.equal(byTerm.get('деплой')?.level, 'required', 'deploy in Обязанности -> required');
+  assert.equal(byTerm.get('логи')?.level, 'required', 'logs in Обязанности -> required');
+  assert.equal(byTerm.get('kubernetes')?.level, 'plus', 'Kubernetes only in Будет плюсом -> plus');
+
+  // Direct level verifier check
+  const splitDesc = 'Требования:\n• Интеграции со сторонними сервисами.\nБудет преимуществом:\n• Опыт с Kafka.';
+  assert.equal(verifyTermLevelInDescription('интеграции', 'plus', splitDesc), 'required');
+  assert.equal(verifyTermLevelInDescription('Kafka', 'required', splitDesc), 'plus');
+});
+
+test('Item 6: ООО ЦУП (Python + Frappe) drops hallucinated buzzwords and fixes интеграции=required while keeping Docker/CI/CD/Git/ERPNext=plus', () => {
+  const cupText = [
+    'Цель роли: Разрабатывать и сопровождать серверную часть корпоративных ИТ-решений на базе Python и Frappe, обеспечивая техническую реализацию требований бизнеса, которые формализует аналитик, и эффективно используя инструменты искусственного интеллекта для ускорения и повышения качества разработки. Ключевые обязанности:',
+    '• Разработка и поддержка backend-компонентов на Python с использованием фреймворка Frappe (ERPNext и кастомные приложения).',
+    '• Реализация функциональных требований, описанных аналитиком (ТЗ, user stories, BPMN/UML-схемы), с уточнением деталей у аналитика и бизнес-заказчика.',
+    '• Проектирование и оптимизация структуры данных, API, бизнес-логики и интеграций.',
+    '• Участие в проектировании, тестировании, приёмке и запуске решений совместно с аналитиком и командой.',
+    '• Активное применение AI-инструментов (GitHub Copilot, ChatGPT, Codeium и др.) для генерации кода, написания тестов, рефакторинга, документирования и поиска решений.',
+    '• Сопровождение и документирование кода, участие в код-ревью, поддержание актуальности технической документации.',
+    '• Выявление технических рисков и узких мест на ранних этапах, предложение способов их устранения.  Обязательные требования:',
+    '• Опыт коммерческой разработки на Python от 3 лет.',
+    '• Уверенное владение фреймворком Frappe (опыт создания/кастомизации приложений, знание архитектуры, ORM, API, хуков).',
+    '• Опыт работы с базами данных (MySQL/MariaDB, PostgreSQL) и написания SQL-запросов.',
+    '• Понимание принципов REST API, интеграций и микросервисной архитектуры (плюсом).',
+    '• Навык эффективного использования AI-инструментов в повседневной разработке (генерация кода, тестов, документации, анализ ошибок).',
+    '• Умение читать и понимать проектные артефакты аналитика (user stories, BPMN/UML-диаграммы, ТЗ).',
+    '• Опыт работы в команде, взаимодействия с бизнес-заказчиками и аналитиками.',
+    '• Высшее образование (техническое, ИТ или смежное).  Будет преимуществом:',
+    '• Опыт участия в проектах в сфере электроэнергетики (цифровизация, автоматизация технологических процессов, учёт ресурсов, диспетчеризация).',
+    '• Знание отраслевой специфики энергетики и нормативной базы.',
+    '• Опыт работы с ERP-системами (ERPNext).',
+    '• Знание Docker, CI/CD, Git.  Личностные качества:',
+    '• Аналитическое мышление, системность.',
+    '• Коммуникабельность, умение работать в команде.',
+    '• Готовность к многозадачности и работе в условиях меняющихся требований.',
+  ].join('\n');
+
+  const simulatedHallucinatedAiOutput: ExtractedKeyword[] = [
+    { term: 'Python', group: 'technologies', level: 'required' },
+    { term: 'Frappe', group: 'technologies', level: 'required' },
+    { term: 'ERPNext', group: 'technologies', level: 'required' },
+    { term: 'интеграции', group: 'tasks', level: 'plus' },
+    { term: 'Docker', group: 'technologies', level: 'plus' },
+    { term: 'CI/CD', group: 'technologies', level: 'plus' },
+    { term: 'Git', group: 'technologies', level: 'plus' },
+    // Hallucinations absent from ЦУП text:
+    { term: 'фичи', group: 'tasks', level: 'required' },
+    { term: 'багфиксинг', group: 'tasks', level: 'required' },
+    { term: 'деплой', group: 'tasks', level: 'required' },
+    { term: 'мониторинг', group: 'tasks', level: 'required' },
+    { term: 'логирование', group: 'tasks', level: 'required' },
+    { term: 'техдолг', group: 'tasks', level: 'plus' },
+  ];
+
+  const grounded = groundAndVerifyVacancyKeywords({
+    aiKeywords: simulatedHallucinatedAiOutput,
+    atsKeywords: [],
+    description: cupText,
+  });
+  const keptTerms = new Set(grounded.keywords.map((k) => k.term.toLowerCase()));
+  const droppedSet = new Set(grounded.droppedTerms.map((t) => t.toLowerCase()));
+
+  for (const hallucinated of ['фичи', 'багфиксинг', 'деплой', 'мониторинг', 'логирование', 'техдолг']) {
+    assert.equal(keptTerms.has(hallucinated), false, `Hallucinated word "${hallucinated}" must be dropped`);
+    assert.equal(droppedSet.has(hallucinated), true, `"${hallucinated}" must be recorded in droppedTerms`);
+  }
+
+  const byLower = new Map(grounded.keywords.map((k) => [k.term.toLowerCase(), k]));
+  assert.equal(byLower.get('интеграции')?.level, 'required');
+  assert.equal(byLower.get('docker')?.level, 'plus');
+  assert.equal(byLower.get('ci/cd')?.level, 'plus');
+  assert.equal(byLower.get('git')?.level, 'plus');
+  // ERPNext appears only parenthetically in Ключевые обязанности ("(ERPNext и кастомные приложения)") + explicitly under Будет преимуществом -> plus!
+  assert.equal(byLower.get('erpnext')?.level, 'plus');
 });
 
 

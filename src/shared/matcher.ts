@@ -1,11 +1,20 @@
 import type { ResumeMatchOverrideEntry, ResumeMatchStatus, SynonymGroup } from './types';
 
+const UNICODE_DASH_REGEX = /[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/g;
+
+/**
+ * Normalizes Unicode hyphens/dashes (‑, –, —, −) to ASCII "-".
+ */
+export function normalizeDashes(input: string): string {
+  return input.replace(UNICODE_DASH_REGEX, '-');
+}
+
 /**
  * Normalizes a string for case-insensitive and Cyrillic ё/е-agnostic matching,
  * collapsing repeated whitespace while preserving technical punctuation (+, #, ., /, -).
  */
 export function normalizeText(input: string): string {
-  return input
+  return normalizeDashes(input)
     .toLowerCase()
     .replace(/ё/g, 'е')
     .replace(/[\u00A0\t\r\n]+/g, ' ')
@@ -23,7 +32,18 @@ const WWW_URL_REGEX = /(?<![\p{L}\p{N}_])www\.[^\s<>()[\]"']+/giu;
 const DOMAIN_WITH_PATH_REGEX =
   /(?<![\p{L}\p{N}_@.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:ru|com|org|net|io|dev|me|pro|app|ai|gg|by|kz|ua|info|co|tv|su|be|рф)\/[^\s<>()[\]"']*/giu;
 const BARE_DOMAIN_REGEX =
-  /(?<![\p{L}\p{N}_@.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:ru|com|org|by|kz|ua|su|info|рф)(?![\p{L}\p{N}_./-])/giu;
+  /(?<![\p{L}\p{N}_@.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:ru|com|org|net|io|dev|me|pro|app|ai|by|kz|ua|su|info|рф)(?![\p{L}\p{N}_./-])/giu;
+
+const PRESERVED_TECH_DOT_NAMES = new Set([
+  'asp.net',
+  'vb.net',
+  'ado.net',
+  'paint.net',
+  'socket.io',
+  'draw.io',
+  'ethers.js',
+  'three.js',
+]);
 
 /**
  * Strips email addresses and URLs from resume text while preserving technical names
@@ -35,11 +55,13 @@ export function stripEmailsAndUrls(input: string): string {
     .replace(PROTOCOL_URL_REGEX, (m) => ' '.repeat(m.length))
     .replace(WWW_URL_REGEX, (m) => ' '.repeat(m.length))
     .replace(DOMAIN_WITH_PATH_REGEX, (m) => ' '.repeat(m.length))
-    .replace(BARE_DOMAIN_REGEX, (m) => ' '.repeat(m.length));
+    .replace(BARE_DOMAIN_REGEX, (m) =>
+      PRESERVED_TECH_DOT_NAMES.has(m.toLowerCase()) ? m : ' '.repeat(m.length),
+    );
 }
 
 function prepareResumeForSearch(resumeText: string): { display: string; normalized: string } {
-  const sanitized = stripEmailsAndUrls(resumeText);
+  const sanitized = stripEmailsAndUrls(normalizeDashes(resumeText));
   const display = sanitized
     .replace(/[\u00A0\t\r\n]+/g, ' ')
     .replace(/\s+/g, ' ')
@@ -225,16 +247,41 @@ function tokenizeClauseWords(text: string): TokenSpan[] {
   const re = /[a-zа-я0-9+#._/-]+/gi;
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
+    const leadingTrim = m[0].length - m[0].replace(/^[.,;:!?()[\]«»"']+/, '').length;
     const raw = m[0].replace(/^[.,;:!?()[\]«»"']+|[.,;:!?()[\]«»"']+$/g, '');
     if (!raw) continue;
+    const baseIndex = m.index + leadingTrim;
+
+    // Split compound hyphenated words where every segment is >= 2 letters (e.g. "sql-запросов", "код-ревью")
+    // so "Оптимизация SQL-запросов" matches "оптимизировал SQL запросы" in both directions.
+    if (raw.includes('-') && /^[a-zа-я]{2,}(?:-[a-zа-я]{2,})+$/i.test(raw)) {
+      let offset = 0;
+      const parts = raw.split('-');
+      for (const part of parts) {
+        if (part) {
+          const isCyr = isCyrillicWord(part);
+          tokens.push({
+            raw: part,
+            inflection: isCyr ? getRussianInflectionBase(part) : part,
+            root: isCyr ? stemRussianWord(part) : part,
+            isCyrillic: isCyr,
+            index: baseIndex + offset,
+            length: part.length,
+          });
+        }
+        offset += part.length + 1;
+      }
+      continue;
+    }
+
     const isCyr = isCyrillicWord(raw);
     tokens.push({
       raw,
       inflection: isCyr ? getRussianInflectionBase(raw) : raw,
       root: isCyr ? stemRussianWord(raw) : raw,
       isCyrillic: isCyr,
-      index: m.index,
-      length: m[0].length,
+      index: baseIndex,
+      length: raw.length,
     });
   }
   return tokens;
@@ -404,6 +451,8 @@ export function matchSingleTermInText(
 
 const BUILTIN_RESUME_SYNONYM_SETS: ReadonlyArray<ReadonlyArray<string>> = [
   ['Код-ревью', 'код ревью', 'ревью', 'ревью кода', 'проведение код-ревью', 'Code Review', 'Code-Review'],
+  ['Nuxt.js', 'Nuxt', 'NuxtJS'],
+  ['метрики', 'metrics', 'metric', 'метрика'],
 ];
 
 /**

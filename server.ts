@@ -8,6 +8,7 @@ import type {
   AllowedGeminiModel,
   AnalyzeRequestPayload,
   CollectRequestPayload,
+  CollectSearchQueryItem,
   ManualVacancyPayload,
   SynonymGroup,
   Vacancy,
@@ -24,6 +25,7 @@ import { isGroqConfigured } from './src/server/groqAnalyzer';
 import {
   fetchHhAreasTree,
   fetchHhSuggestions,
+  previewHhSearchVacancies,
   validateHhUrl,
 } from './src/server/hhParser';
 import {
@@ -51,7 +53,12 @@ import {
   queryActivityLogs,
   readRawActivityLogJsonl,
 } from './src/server/activityLogger';
-import { MAX_BATCH_ITEMS } from './src/shared/constants';
+import {
+  MAX_BATCH_ITEMS,
+  MAX_SEARCH_QUERIES,
+  formatSearchQueryLabel,
+  getExperienceLabel,
+} from './src/shared/constants';
 import {
   blockDataDirectoryMiddleware,
   rejectForeignOriginMiddleware,
@@ -142,12 +149,197 @@ async function startServer() {
     }
   });
 
+  function sanitizeSearchQueries(body: Partial<CollectRequestPayload>): CollectSearchQueryItem[] {
+    if (Array.isArray(body.queries) && body.queries.length > 0) {
+      const cleaned: CollectSearchQueryItem[] = [];
+      for (const raw of body.queries.slice(0, MAX_SEARCH_QUERIES)) {
+        if (!raw || typeof raw !== 'object') continue;
+        const query = typeof raw.query === 'string' ? raw.query.trim() : '';
+        const selectedHhIds = Array.isArray(raw.selectedHhIds)
+          ? raw.selectedHhIds.map((id) => String(id).trim()).filter((id) => /^\d{5,12}$/.test(id))
+          : undefined;
+        if (!query && (!selectedHhIds || selectedHhIds.length === 0)) continue;
+        cleaned.push({
+          id: typeof raw.id === 'string' ? raw.id : undefined,
+          query,
+          experience: typeof raw.experience === 'string' ? raw.experience.trim() : '',
+          limit: Math.max(1, Math.min(60, Number(raw.limit) || 15)),
+          selectedHhIds: selectedHhIds && selectedHhIds.length > 0 ? selectedHhIds : undefined,
+        });
+      }
+      return cleaned;
+    }
+
+    const query = typeof body.query === 'string' ? body.query.trim() : '';
+    const selectedHhIds = Array.isArray(body.selectedHhIds)
+      ? body.selectedHhIds.map((id) => String(id).trim()).filter((id) => /^\d{5,12}$/.test(id))
+      : undefined;
+    if (!query && (!selectedHhIds || selectedHhIds.length === 0)) {
+      return [];
+    }
+    return [
+      {
+        query,
+        experience: typeof body.experience === 'string' ? body.experience.trim() : '',
+        limit: Math.max(1, Math.min(60, Number(body.limit) || 15)),
+        selectedHhIds: selectedHhIds && selectedHhIds.length > 0 ? selectedHhIds : undefined,
+      },
+    ];
+  }
+
+  app.post('/api/hh/preview', async (req, res) => {
+    const body = (req.body || {}) as Partial<CollectRequestPayload>;
+    const rawQueries = sanitizeSearchQueries(body).filter((q) => q.query.trim().length > 0);
+    if (rawQueries.length === 0) {
+      res.status(400).json({ error: 'Введите хотя бы один поисковый запрос (например: Python разработчик).' });
+      return;
+    }
+
+    const areas = Array.isArray(body.areas)
+      ? body.areas.map(String).filter((a) => /^\d{1,8}$/.test(a.trim()))
+      : body.area && /^\d{1,8}$/.test(String(body.area).trim())
+        ? [String(body.area).trim()]
+        : [];
+
+    const seenIds = new Set<string>();
+    const allItems: Array<{
+      hhId: string;
+      title: string;
+      company?: string;
+      area?: string;
+      salary?: string;
+      url: string;
+      queryIndex: number;
+      query: string;
+      experience: string;
+      queryLabel: string;
+    }> = [];
+    const groups: Array<{
+      index: number;
+      query: string;
+      experience: string;
+      experienceLabel: string;
+      label: string;
+      items: typeof allItems;
+      duplicatesSkipped: number;
+      error?: string;
+    }> = [];
+
+    try {
+      for (let i = 0; i < rawQueries.length; i += 1) {
+        const q = rawQueries[i];
+        const queryIndex = i + 1;
+        const experience = (q.experience ?? '').trim();
+        const experienceLabel = getExperienceLabel(experience);
+        const label = formatSearchQueryLabel(q.query, experience);
+        const limit = Math.max(1, Math.min(60, Number(q.limit) || 15));
+
+        const preview = await previewHhSearchVacancies({
+          query: q.query,
+          areas,
+          experience,
+          limit,
+        });
+
+        if (preview.block?.blocked) {
+          appendActivityLog({
+            category: 'hh',
+            level: 'error',
+            action: 'hh.search.preview.blocked',
+            message: `hh.ru ограничил доступ при предпросмотре запроса ${queryIndex}/${rawQueries.length} «${label}».`,
+            details: { query: q.query, experience, reason: preview.block.reason },
+          });
+          res.status(429).json({
+            error: preview.block.message || 'hh.ru ограничил доступ при предпросмотре поиска.',
+            reason: preview.block.reason,
+            items: allItems,
+            groups,
+          });
+          return;
+        }
+
+        const groupItems: typeof allItems = [];
+        let duplicatesSkipped = 0;
+        for (const item of preview.items) {
+          if (seenIds.has(item.hhId)) {
+            duplicatesSkipped += 1;
+            continue;
+          }
+          seenIds.add(item.hhId);
+          const tagged = {
+            ...item,
+            queryIndex,
+            query: q.query,
+            experience,
+            queryLabel: label,
+          };
+          groupItems.push(tagged);
+          allItems.push(tagged);
+        }
+
+        groups.push({
+          index: queryIndex,
+          query: q.query,
+          experience,
+          experienceLabel,
+          label,
+          items: groupItems,
+          duplicatesSkipped,
+          error: preview.error && preview.items.length === 0 ? preview.error : undefined,
+        });
+
+        if (i + 1 < rawQueries.length) {
+          await new Promise((resolve) => setTimeout(resolve, 400));
+        }
+      }
+
+      const erroredOnly = groups.length > 0 && groups.every((g) => Boolean(g.error)) && allItems.length === 0;
+      if (erroredOnly) {
+        res.status(502).json({
+          error: `Ошибка предпросмотра hh.ru (${groups[0].error}). Попробуйте снова или вставьте ссылки вручную.`,
+        });
+        return;
+      }
+
+      const partialErrors = groups.filter((g) => g.error);
+      const warning =
+        partialErrors.length > 0
+          ? `Часть запросов вернула ошибку (${partialErrors.map((g) => `«${g.label}»: ${g.error}`).join('; ')}).`
+          : undefined;
+
+      appendActivityLog({
+        category: 'hh',
+        level: partialErrors.length > 0 ? 'warn' : 'info',
+        action: 'hh.search.preview',
+        message: `Предпросмотр hh.ru (${rawQueries.length} зап.): найдено ${allItems.length} уникальных вакансий.`,
+        details: {
+          queriesCount: rawQueries.length,
+          areas,
+          foundCount: allItems.length,
+          groups: groups.map((g) => ({
+            index: g.index,
+            label: g.label,
+            found: g.items.length,
+            duplicatesSkipped: g.duplicatesSkipped,
+            error: g.error,
+          })),
+        },
+      });
+      res.json({ ok: true, items: allItems, groups, warning });
+    } catch (err) {
+      res.status(502).json({
+        error: `Сбой при предпросмотре поиска hh.ru: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
   app.post('/api/hh/collect', (req, res) => {
     const body = req.body as Partial<CollectRequestPayload>;
     const mode = body.mode === 'urls' ? 'urls' : 'search';
+    const sanitizedQueries = mode === 'search' ? sanitizeSearchQueries(body) : [];
 
-    if (mode === 'search' && (!body.query || !body.query.trim())) {
-      res.status(400).json({ error: 'Введите поисковый запрос (например: Frontend разработчик).' });
+    if (mode === 'search' && sanitizedQueries.length === 0) {
+      res.status(400).json({ error: 'Введите хотя бы один поисковый запрос (например: Frontend разработчик).' });
       return;
     }
 
@@ -171,14 +363,21 @@ async function startServer() {
       ? body.areas.map(String).filter((a) => /^\d{1,8}$/.test(a.trim()))
       : undefined;
 
+    const firstQuery = sanitizedQueries[0];
+    const selectedHhIds = Array.isArray(body.selectedHhIds)
+      ? body.selectedHhIds.map((id) => String(id).trim()).filter((id) => /^\d{5,12}$/.test(id))
+      : undefined;
+
     const result = startCollectionJob({
       mode,
-      query: body.query?.trim(),
+      query: firstQuery?.query ?? body.query?.trim(),
+      queries: mode === 'search' ? sanitizedQueries : undefined,
       area: body.area?.trim(),
       areas,
-      experience: body.experience?.trim(),
-      limit: Number(body.limit) || 15,
+      experience: firstQuery?.experience ?? body.experience?.trim(),
+      limit: firstQuery?.limit ?? (Number(body.limit) || 15),
       urls: Array.isArray(body.urls) ? body.urls.map(String) : undefined,
+      selectedHhIds,
       includeSimilar: Boolean(body.includeSimilar),
       similarLimit: Number(body.similarLimit) || 10,
       similarPerVacancy: Number(body.similarPerVacancy) || 2,

@@ -301,6 +301,137 @@ export function parseHhSearchHtml(html: string): string[] {
   return Array.from(ids);
 }
 
+export interface HhSearchPreviewItem {
+  hhId: string;
+  title: string;
+  company?: string;
+  area?: string;
+  salary?: string;
+  url: string;
+}
+
+/**
+ * Parses vacancy cards (ID, title, company, area, salary) from an hh.ru search results HTML page
+ * so users can review and uncheck off-topic roles before scraping full vacancy details.
+ */
+export function parseHhSearchPreviewHtml(html: string): HhSearchPreviewItem[] {
+  const $ = cheerio.load(html);
+  const byId = new Map<string, HhSearchPreviewItem>();
+
+  $('[data-qa="vacancy-serp__vacancy"]').each((_, cardEl) => {
+    const card = $(cardEl);
+    const titleEl = card.find('a[data-qa="serp-item__title"], a[href*="/vacancy/"]').first();
+    const href = titleEl.attr('href') || '';
+    const m = href.match(/\/vacancy\/(\d{5,12})/);
+    if (!m) return;
+
+    const hhId = m[1];
+    if (byId.has(hhId)) return;
+
+    const rawTitle = titleEl.text().replace(/\u00A0/g, ' ').replace(/\s+/g, ' ').trim();
+    const company = card
+      .find('[data-qa="vacancy-serp__vacancy-employer"]')
+      .first()
+      .text()
+      .replace(/\u00A0/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim() || undefined;
+    const area = card
+      .find('[data-qa="vacancy-serp__vacancy-address"]')
+      .first()
+      .text()
+      .replace(/\u00A0/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim() || undefined;
+    const salary = card
+      .find('[data-qa="vacancy-serp__vacancy-compensation"]')
+      .first()
+      .text()
+      .replace(/\u00A0/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim() || undefined;
+
+    byId.set(hhId, {
+      hhId,
+      title: rawTitle || `Вакансия #${hhId}`,
+      company,
+      area,
+      salary,
+      url: `https://hh.ru/vacancy/${hhId}`,
+    });
+  });
+
+  if (byId.size > 0) {
+    return Array.from(byId.values());
+  }
+
+  for (const id of parseHhSearchHtml(html)) {
+    const linkTitle = $(`a[href*="/vacancy/${id}"]`).first().text().replace(/\u00A0/g, ' ').replace(/\s+/g, ' ').trim();
+    byId.set(id, {
+      hhId: id,
+      title: linkTitle || `Вакансия #${id}`,
+      url: `https://hh.ru/vacancy/${id}`,
+    });
+  }
+
+  return Array.from(byId.values());
+}
+
+export async function previewHhSearchVacancies(params: {
+  query: string;
+  areas?: string[];
+  experience?: string;
+  limit: number;
+  signal?: AbortSignal;
+  fetchPage?: typeof fetchHhSafe;
+}): Promise<{
+  items: HhSearchPreviewItem[];
+  block?: BlockDetectionResult;
+  error?: string;
+}> {
+  const fetchFn = params.fetchPage ?? fetchHhSafe;
+  const limit = Math.max(1, Math.min(60, Number(params.limit) || 15));
+  const selectedAreas = normalizeAreaIds(params.areas);
+  const maxPages = Math.min(4, Math.ceil(limit / 20) + 1);
+  const items: HhSearchPreviewItem[] = [];
+  const seenIds = new Set<string>();
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const url = buildHhSearchUrl({
+      query: params.query,
+      areas: selectedAreas,
+      experience: params.experience,
+      page,
+      itemsOnPage: 20,
+    });
+    const res = await fetchFn(url, params.signal);
+    if (res.block?.blocked) {
+      return { items, block: res.block };
+    }
+    if (!res.ok) {
+      return {
+        items,
+        error: items.length > 0 ? undefined : (res.error || `HTTP ${res.status}`),
+      };
+    }
+
+    const pageItems = parseHhSearchPreviewHtml(res.body);
+    if (pageItems.length === 0) break;
+
+    for (const item of pageItems) {
+      if (items.length >= limit) break;
+      if (!seenIds.has(item.hhId)) {
+        seenIds.add(item.hhId);
+        items.push(item);
+      }
+    }
+
+    if (items.length >= limit) break;
+  }
+
+  return { items };
+}
+
 function formatCompensation(comp: Record<string, unknown> | null | undefined): string | undefined {
   if (!comp || typeof comp !== 'object') return undefined;
   const fromNum = typeof comp.from === 'number' ? comp.from : undefined;

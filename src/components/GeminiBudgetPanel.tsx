@@ -18,6 +18,7 @@ interface GeminiBudgetPanelProps {
   geminiConfigured: boolean;
   groqConfigured: boolean;
   isBusy: boolean;
+  isFullReanalyzeEstimate?: boolean;
   probingModel: AllowedGeminiModel | null;
   probeFeedback: { ok: boolean; message: string } | null;
   onSelectModel: (model: AllowedGeminiModel) => void;
@@ -60,6 +61,7 @@ export function GeminiBudgetPanel({
   geminiConfigured,
   groqConfigured,
   isBusy,
+  isFullReanalyzeEstimate = false,
   probingModel,
   probeFeedback,
   onSelectModel,
@@ -169,7 +171,7 @@ export function GeminiBudgetPanel({
               )}
               <div className="space-y-1">
                 <p className="font-medium leading-snug">
-                  Предстоящий запуск ({providerDisplayName} · {selectedModel}): потребуется{' '}
+                  {isFullReanalyzeEstimate ? 'Переразбор всех вакансий' : 'Предстоящий запуск'} ({providerDisplayName} · {selectedModel}): потребуется{' '}
                   <span className="font-mono tabular-nums font-semibold">
                     {estimate.requiredRequests}
                   </span>{' '}

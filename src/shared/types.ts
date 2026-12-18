@@ -1,4 +1,6 @@
-export type KeywordGroup = 'technologies' | 'tasks' | 'domain' | 'soft_skills';
+export type KeywordGroup = 'technologies' | 'tasks' | 'domain' | 'soft_skills' | 'conditions';
+
+export type KeywordOrigin = 'ai' | 'ats' | 'both';
 
 export type RequirementLevel = 'required' | 'plus';
 
@@ -10,6 +12,7 @@ export interface ExtractedKeyword {
   term: string;
   group: KeywordGroup;
   level: RequirementLevel;
+  origin?: KeywordOrigin;
 }
 
 export interface Vacancy {
@@ -33,9 +36,15 @@ export interface Vacancy {
   descriptionTruncated?: boolean;
   truncatedFromChars?: number;
   extractedKeywords: ExtractedKeyword[];
+  droppedHallucinatedCount?: number;
+  droppedHallucinatedTerms?: string[];
   fromCache?: boolean;
   similarSourceId?: string;
   similarSourceTitle?: string;
+  searchQuery?: string;
+  searchExperience?: string;
+  searchQueryLabel?: string;
+  searchQueryIndex?: number;
 }
 
 export interface SynonymGroup {
@@ -91,6 +100,22 @@ export interface WorkspaceState {
   updatedAt: string;
 }
 
+export type SearchQueryStatus = 'pending' | 'searching' | 'loading' | 'done' | 'error' | 'skipped';
+
+export interface SearchQueryProgress {
+  index: number;
+  query: string;
+  experience?: string;
+  experienceLabel: string;
+  label: string;
+  status: SearchQueryStatus;
+  foundCount: number;
+  collectedCount: number;
+  duplicatesSkipped: number;
+  failedCount: number;
+  error?: string;
+}
+
 export interface ActiveJobState {
   id: string;
   kind: 'collection' | 'analysis';
@@ -102,6 +127,7 @@ export interface ActiveJobState {
   fromCache: number;
   reason?: IncompleteReason;
   warningMessage?: string;
+  queryProgress?: SearchQueryProgress[];
   startedAt: string;
   finishedAt?: string;
 }
@@ -117,6 +143,7 @@ export interface AggregatedKeyword {
   vacancyShare: number;
   vacancyIds: string[];
   aliasesMatched: string[];
+  origin?: KeywordOrigin;
   inResume: boolean;
   resumeStatus: ResumeMatchStatus;
   autoResumeStatus: ResumeMatchStatus;
@@ -176,6 +203,7 @@ export interface AnalyticsSummary {
   pendingVacancies: number;
   failedVacancies: number;
   vacanciesWithTags: number;
+  totalDroppedHallucinated?: number;
   isIncomplete: boolean;
   textKeywords: AggregatedKeyword[];
   hhTags: AggregatedTag[];
@@ -194,14 +222,24 @@ export interface HhSuggestion {
   kind: 'position' | 'query';
 }
 
+export interface CollectSearchQueryItem {
+  id?: string;
+  query: string;
+  experience?: string;
+  limit?: number;
+  selectedHhIds?: string[];
+}
+
 export interface CollectRequestPayload {
   mode: 'search' | 'urls';
   query?: string;
+  queries?: CollectSearchQueryItem[];
   area?: string;
   areas?: string[];
   experience?: string;
   limit?: number;
   urls?: string[];
+  selectedHhIds?: string[];
   includeSimilar?: boolean;
   similarLimit?: number;
   similarPerVacancy?: number;

@@ -133,5 +133,33 @@ test('Matches .js/JS framework spelling variants and Код-ревью/ревь�
   assert.equal(matchTermInResume('Java', 'Разработка на JavaScript и NestJS.').status, 'absent');
 });
 
+test('Item 7, Item 18 & Item 19: normalizes Unicode hyphens, strips bare ivanov.net while keeping ASP.NET, and matches SQL-запросов with SQL запросы', () => {
+  // Item 7: Unicode hyphens (U+2011 non-breaking hyphen, en-dash, em-dash)
+  const unicodeResume = 'Опыт регулярного код‑ревью, CI–CD пайплайнов и e—commerce систем.';
+  assert.equal(matchTermInResume('Код-ревью', unicodeResume).status, 'present');
+  assert.equal(matchTermInResume('CI-CD', unicodeResume).status, 'present');
+
+  // Item 18: Bare domains without protocol must NOT trigger .NET false positives
+  const portfolioResume = 'Портфолио: ivanov.net, blog.dev, landing.io, showcase.app. Стек: Python и FastAPI.';
+  assert.equal(matchTermInResume('.NET', portfolioResume).status, 'absent');
+  assert.equal(matchTermInResume('dev', portfolioResume).status, 'absent');
+
+  // Real dot-containing tech terms must still match cleanly
+  assert.equal(matchTermInResume('.NET', 'Стек: ASP.NET Core, .NET 8 и ivanov.net').status, 'present');
+  assert.equal(matchTermInResume('Node.js', 'Стек: Node.js и Socket.IO (сайт myportfolio.io)').status, 'present');
+  assert.equal(matchTermInResume('Socket.IO', 'Стек: Node.js и Socket.IO (сайт myportfolio.io)').status, 'present');
+
+  // Item 19: Hyphenated compound vs spaces (splits SQL-запросов -> sql + запросов)
+  const sqlVerbResume = 'Ускорял бэкенд, оптимизировал SQL запросы и строил индексы.';
+  const sqlVerbMatch = matchTermInResume('Оптимизация SQL-запросов', sqlVerbResume);
+  assert.equal(sqlVerbMatch.status, 'similar');
+  assert.equal(sqlVerbMatch.matchedText, 'оптимизировал SQL запросы');
+
+  const sqlNounResume = 'Опыт оптимизации SQL запросов и индексов.';
+  const sqlNounMatch = matchTermInResume('Оптимизация SQL-запросов', sqlNounResume);
+  assert.equal(sqlNounMatch.matched, true);
+  assert.equal(sqlNounMatch.status, 'present');
+});
+
 
 

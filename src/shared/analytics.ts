@@ -1,5 +1,10 @@
 import { extractConversationalAtsKeywords } from './atsKeywords';
-import { getRussianInflectionBase, isPhrasePresentInResume, matchTermInResume, normalizeText } from './matcher';
+import {
+  consolidateVacancyKeywords,
+  isShortAmbiguousTermAllowed,
+  resolveCanonicalKeywordGroup,
+} from './grounding';
+import { getRussianInflectionBase, isPhrasePresentInResume, matchTermInResume, normalizeDashes, normalizeText } from './matcher';
 import type {
   AggregatedKeyword,
   AggregatedTag,
@@ -7,6 +12,7 @@ import type {
   ExtractedKeyword,
   GradeStatRow,
   KeywordGroup,
+  KeywordOrigin,
   ResumeMatchOverride,
   ResumeMatchOverrideEntry,
   ResumeMatchStatus,
@@ -34,6 +40,7 @@ const ATOMIC_SLASH_TERMS = new Set([
   'r&d',
   '24/7',
   '24/7/365',
+  'async/await',
 ]);
 
 const ATOMIC_SLASH_TERMS_LIST = Array.from(ATOMIC_SLASH_TERMS).sort((a, b) => b.length - a.length);
@@ -99,7 +106,7 @@ function splitPreservingAtomicSlashTerms(term: string): string[] {
  * "1С", ".NET", "44-ФЗ", "3D", and atomic slash terms like "CI/CD", "TCP/IP стек".
  */
 export function splitAtomicTerms(raw: string): string[] {
-  const trimmed = stripLeadingListMarker(raw);
+  const trimmed = stripLeadingListMarker(normalizeDashes(raw));
   if (!trimmed) return [];
 
   // Split by semicolon, newline, or comma outside parentheses
@@ -134,19 +141,28 @@ export function splitAtomicTerms(raw: string): string[] {
   return result;
 }
 
+function mergeKeywordOrigins(a?: KeywordOrigin, b?: KeywordOrigin): KeywordOrigin | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  if (a === b) return a;
+  return 'both';
+}
+
 /**
- * Normalizes and explodes extracted AI keywords so every entry is atomic (1 term per cell).
+ * Normalizes and explodes extracted AI keywords so every entry is atomic (1 term per cell),
+ * and enforces a single canonical group per term within a vacancy.
  */
 export function sanitizeExtractedKeywords(items: ExtractedKeyword[]): ExtractedKeyword[] {
   const seen = new Map<string, ExtractedKeyword>();
 
   for (const item of items) {
     if (!item || typeof item.term !== 'string') continue;
-    const validGroup: KeywordGroup =
+    const rawGroup: KeywordGroup =
       item.group === 'technologies' ||
       item.group === 'tasks' ||
       item.group === 'domain' ||
-      item.group === 'soft_skills'
+      item.group === 'soft_skills' ||
+      item.group === 'conditions'
         ? item.group
         : 'technologies';
     const validLevel = item.level === 'plus' ? 'plus' : 'required';
@@ -154,18 +170,22 @@ export function sanitizeExtractedKeywords(items: ExtractedKeyword[]): ExtractedK
     const split = splitAtomicTerms(item.term);
     for (const term of split) {
       if (term.length < 1 || term.length > 120) continue;
-      const key = `${normalizeText(term)}::${validGroup}`;
+      const validGroup = resolveCanonicalKeywordGroup(term, rawGroup);
+      const key = canonicalizeTermKey(term) || normalizeText(term);
       const existing = seen.get(key);
       if (!existing) {
-        seen.set(key, { term, group: validGroup, level: validLevel });
-      } else if (existing.level === 'plus' && validLevel === 'required') {
-        // Required takes precedence over plus within the same vacancy
-        existing.level = 'required';
+        seen.set(key, { term, group: validGroup, level: validLevel, origin: item.origin });
+      } else {
+        if (existing.level === 'plus' && validLevel === 'required') {
+          existing.level = 'required';
+        }
+        existing.group = resolveCanonicalKeywordGroup(existing.term, existing.group);
+        existing.origin = mergeKeywordOrigins(existing.origin, item.origin);
       }
     }
   }
 
-  return Array.from(seen.values());
+  return consolidateVacancyKeywords(Array.from(seen.values()));
 }
 
 const BUILTIN_CANONICAL_ALIASES: ReadonlyMap<string, string> = new Map([
@@ -177,6 +197,9 @@ const BUILTIN_CANONICAL_ALIASES: ReadonlyMap<string, string> = new Map([
   ['code-review', 'Код-ревью'],
   ['проведение код-ревью', 'Код-ревью'],
   ['проведение код ревью', 'Код-ревью'],
+  ['nuxt', 'Nuxt.js'],
+  ['nuxtjs', 'Nuxt.js'],
+  ['nuxt.js', 'Nuxt.js'],
 ]);
 
 /**
@@ -184,6 +207,7 @@ const BUILTIN_CANONICAL_ALIASES: ReadonlyMap<string, string> = new Map([
  * - case and ё/е differences
  * - Unicode dashes and spaces around "/"
  * - JS framework ".js" / "-js" / " js" / "js" spellings ("Nest.js" == "NestJS", "Node.js" == "NodeJS")
+ * - Nuxt <-> Nuxt.js and metrics <-> метрики
  * - internal letter-to-letter hyphens ("код-ревью" == "код ревью", "SQL-запросы" == "SQL запросы")
  * - Russian case/number inflections on Cyrillic words ("Интеграция с X" == "Интеграции с X")
  * while keeping distinct technologies ("Java" vs "JavaScript", "C" vs "C++" vs "C#", "SQL" vs "PostgreSQL") strictly separate.
@@ -193,7 +217,6 @@ export function canonicalizeTermKey(rawTerm: string): string {
   if (!s) return '';
 
   s = s
-    .replace(/[–—−]/g, '-')
     .replace(/\s*\/\s*/g, '/')
     .replace(/\bback[\s-]+end\b/g, 'backend')
     .replace(/\bfront[\s-]+end\b/g, 'frontend')
@@ -207,6 +230,9 @@ export function canonicalizeTermKey(rawTerm: string): string {
     .replace(/(?<=[\p{L}])-(?=[\p{L}])/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+
+  if (s === 'nuxt') return 'nuxtjs';
+  if (s === 'metrics' || s === 'metric' || s === 'метрика' || s === 'метрики') return 'метрики';
 
   const tokens = s.split(' ').map((tok) => {
     if (tok === 'со') return 'с';
@@ -534,6 +560,11 @@ export function computeAnalytics(
   const failedVacancies = vacancies.filter((v) => v.analysisStatus === 'failed').length;
   const vacanciesWithTags = vacancies.filter((v) => v.keySkills.length > 0).length;
 
+  const totalDroppedHallucinated = vacancies.reduce(
+    (sum, v) => sum + (v.droppedHallucinatedCount ?? 0),
+    0,
+  );
+
   const stopSet = buildStopWordSet(stopWords, synonymGroups);
 
   // --- Column 1: Keywords extracted from vacancy descriptions ---
@@ -545,6 +576,7 @@ export function computeAnalytics(
     plusVacancies: Set<string>;
     allVacancies: Set<string>;
     aliases: Set<string>;
+    origin?: KeywordOrigin;
   }
 
   const kwMap = new Map<string, KeywordAcc>();
@@ -552,56 +584,87 @@ export function computeAnalytics(
   for (const vacancy of vacancies) {
     if (vacancy.analysisStatus !== 'done') continue;
 
-    // Deduplicate terms within a single vacancy AFTER synonym resolution
+    // Deduplicate terms within a single vacancy AFTER consolidation & synonym resolution
     const perVacancy = new Map<
       string,
-      { display: string; rawTerms: Set<string>; group: KeywordGroup; level: 'required' | 'plus'; isCanonical: boolean }
+      {
+        display: string;
+        rawTerms: Set<string>;
+        group: KeywordGroup;
+        level: 'required' | 'plus';
+        isCanonical: boolean;
+        origin: KeywordOrigin;
+      }
     >();
 
-    for (const rawItem of vacancy.extractedKeywords) {
-      const atomicList = splitAtomicTerms(rawItem.term);
-      for (const atomic of atomicList) {
-        const resolved = resolveSynonym(atomic, synonymGroups);
-        if (!resolved.key || stopSet.has(resolved.key) || stopSet.has(normalizeText(atomic))) {
-          continue;
+    const hasDesc = Boolean(vacancy.description && vacancy.description.trim());
+    const consolidatedVacancyItems = consolidateVacancyKeywords(
+      vacancy.extractedKeywords.flatMap((rawItem) =>
+        splitAtomicTerms(rawItem.term).map((atomic) => ({
+          term: atomic,
+          group: resolveCanonicalKeywordGroup(atomic, rawItem.group),
+          level: rawItem.level,
+          origin: rawItem.origin ?? ('ai' as KeywordOrigin),
+        })),
+      ),
+    );
+
+    for (const item of consolidatedVacancyItems) {
+      if (hasDesc && !isShortAmbiguousTermAllowed(item.term, vacancy.description)) {
+        continue;
+      }
+      const resolved = resolveSynonym(item.term, synonymGroups);
+      if (!resolved.key || stopSet.has(resolved.key) || stopSet.has(normalizeText(item.term))) {
+        continue;
+      }
+      const resolvedGroup = resolveCanonicalKeywordGroup(resolved.display, item.group);
+      const itemOrigin: KeywordOrigin = item.origin ?? 'ai';
+      const existing = perVacancy.get(resolved.key);
+      const isCanonical = resolved.isCanonical;
+      if (!existing) {
+        perVacancy.set(resolved.key, {
+          display: resolved.display,
+          rawTerms: new Set([item.term.trim()]),
+          group: resolvedGroup,
+          level: item.level,
+          isCanonical,
+          origin: itemOrigin,
+        });
+      } else {
+        existing.rawTerms.add(item.term.trim());
+        existing.origin = mergeKeywordOrigins(existing.origin, itemOrigin) ?? existing.origin;
+        if (isCanonical && !existing.isCanonical) {
+          existing.display = resolved.display;
+          existing.isCanonical = true;
         }
-        const existing = perVacancy.get(resolved.key);
-        const isCanonical = resolved.isCanonical;
-        if (!existing) {
-          perVacancy.set(resolved.key, {
-            display: resolved.display,
-            rawTerms: new Set([atomic.trim()]),
-            group: rawItem.group,
-            level: rawItem.level,
-            isCanonical,
-          });
-        } else {
-          existing.rawTerms.add(atomic.trim());
-          if (isCanonical && !existing.isCanonical) {
-            existing.display = resolved.display;
-            existing.isCanonical = true;
-          }
-          if (existing.level === 'plus' && rawItem.level === 'required') {
-            existing.level = 'required';
-          }
+        if (existing.level === 'plus' && item.level === 'required') {
+          existing.level = 'required';
         }
       }
     }
 
-    // Complement with everyday/conversational ATS keywords found in description without overriding AI terms
+    // Complement with everyday/conversational ATS keywords found in description and mark shared matches as 'both'
     for (const atsItem of extractConversationalAtsKeywords(vacancy.description)) {
+      if (hasDesc && !isShortAmbiguousTermAllowed(atsItem.term, vacancy.description)) {
+        continue;
+      }
       const resolved = resolveSynonym(atsItem.term, synonymGroups);
       if (!resolved.key || stopSet.has(resolved.key) || stopSet.has(normalizeText(atsItem.term))) {
         continue;
       }
-      if (!perVacancy.has(resolved.key)) {
+      const existing = perVacancy.get(resolved.key);
+      if (!existing) {
         perVacancy.set(resolved.key, {
           display: resolved.display,
           rawTerms: new Set([atsItem.term]),
-          group: atsItem.group,
+          group: resolveCanonicalKeywordGroup(resolved.display, atsItem.group),
           level: atsItem.level,
           isCanonical: resolved.isCanonical,
+          origin: 'ats',
         });
+      } else {
+        existing.rawTerms.add(atsItem.term);
+        existing.origin = mergeKeywordOrigins(existing.origin, 'ats') ?? existing.origin;
       }
     }
 
@@ -611,17 +674,20 @@ export function computeAnalytics(
         acc = {
           displayCounts: new Map(),
           canonicalHint: item.isCanonical ? item.display : undefined,
-          groupCounts: { technologies: 0, tasks: 0, domain: 0, soft_skills: 0 },
+          groupCounts: { technologies: 0, tasks: 0, domain: 0, soft_skills: 0, conditions: 0 },
           requiredVacancies: new Set(),
           plusVacancies: new Set(),
           allVacancies: new Set(),
           aliases: new Set(),
+          origin: item.origin,
         };
         kwMap.set(key, acc);
+      } else {
+        acc.origin = mergeKeywordOrigins(acc.origin, item.origin);
       }
       if (item.isCanonical) acc.canonicalHint = item.display;
       acc.displayCounts.set(item.display, (acc.displayCounts.get(item.display) ?? 0) + 1);
-      acc.groupCounts[item.group] += 1;
+      acc.groupCounts[item.group] = (acc.groupCounts[item.group] ?? 0) + 1;
       acc.allVacancies.add(vacancy.id);
       if (item.level === 'required') {
         acc.requiredVacancies.add(vacancy.id);
@@ -647,6 +713,7 @@ export function computeAnalytics(
           dominantGroup = g;
         }
       });
+      dominantGroup = resolveCanonicalKeywordGroup(term, dominantGroup);
 
       const match = matchTermInResume(term, resumeText, synonymGroups);
       const override = hasResume
@@ -664,6 +731,7 @@ export function computeAnalytics(
         vacancyShare: Math.round((acc.allVacancies.size / denomKeywords) * 1000) / 10,
         vacancyIds: Array.from(acc.allVacancies),
         aliasesMatched: Array.from(acc.aliases).filter((a) => normalizeText(a) !== normalizeText(term)),
+        origin: acc.origin ?? 'ai',
         inResume: effectiveStatus === 'present',
         resumeStatus: effectiveStatus,
         autoResumeStatus: match.status,
@@ -768,6 +836,7 @@ export function computeAnalytics(
     pendingVacancies,
     failedVacancies,
     vacanciesWithTags,
+    totalDroppedHallucinated,
     isIncomplete: pendingVacancies > 0 || failedVacancies > 0,
     textKeywords,
     hhTags,

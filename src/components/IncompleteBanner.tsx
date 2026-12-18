@@ -1,6 +1,12 @@
 import { AlertTriangle, RefreshCw, Square, X } from 'lucide-react';
-import { MAX_DESCRIPTION_CHARS } from '../shared/constants';
-import type { ActiveJobState, AnalyticsSummary, RunNotice, WorkspaceState } from '../shared/types';
+import { MAX_DESCRIPTION_CHARS, getProviderForModel } from '../shared/constants';
+import type {
+  ActiveJobState,
+  AllowedGeminiModel,
+  AnalyticsSummary,
+  RunNotice,
+  WorkspaceState,
+} from '../shared/types';
 
 interface IncompleteBannerProps {
   analytics: AnalyticsSummary;
@@ -10,6 +16,7 @@ interface IncompleteBannerProps {
   corruptionWarning?: WorkspaceState['corruptionWarning'];
   stalePromptCount?: number;
   truncatedDescriptionCount?: number;
+  selectedModel?: AllowedGeminiModel;
   onRetryFailed: () => void;
   onAnalyzePending: () => void;
   onReanalyzeStale?: () => void;
@@ -25,6 +32,7 @@ export function IncompleteBanner({
   corruptionWarning,
   stalePromptCount = 0,
   truncatedDescriptionCount = 0,
+  selectedModel,
   onRetryFailed,
   onAnalyzePending,
   onReanalyzeStale,
@@ -72,16 +80,75 @@ export function IncompleteBanner({
                 style={{ transform: `scaleX(${Math.max(0.03, pct / 100)})`, transformOrigin: 'left' }}
               />
             </div>
+
+            {activeJob.kind === 'collection' && activeJob.queryProgress && activeJob.queryProgress.length > 0 && (
+              <ul
+                aria-label="Ход сбора по поисковым запросам"
+                className="mt-3 divide-y divide-blue-100 rounded-md border border-blue-200/80 bg-white/90 text-xs"
+              >
+                {activeJob.queryProgress.map((qp) => {
+                  const statusMeta =
+                    qp.status === 'done'
+                      ? { label: 'Готово', cls: 'text-emerald-700 bg-emerald-50 border-emerald-200' }
+                      : qp.status === 'searching'
+                        ? { label: 'Поиск выдачи…', cls: 'text-blue-700 bg-blue-50 border-blue-200' }
+                        : qp.status === 'loading'
+                          ? { label: 'Загрузка вакансий…', cls: 'text-blue-700 bg-blue-50 border-blue-200' }
+                          : qp.status === 'error'
+                            ? { label: 'Ошибка / частично', cls: 'text-red-700 bg-red-50 border-red-200' }
+                            : qp.status === 'skipped'
+                              ? { label: 'Остановлено', cls: 'text-amber-800 bg-amber-50 border-amber-200' }
+                              : { label: 'В очереди', cls: 'text-slate-600 bg-slate-50 border-slate-200' };
+                  return (
+                    <li
+                      key={`${qp.index}-${qp.label}`}
+                      className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="font-mono text-[11px] font-semibold text-slate-500 tabular-nums shrink-0">
+                          {qp.index}.
+                        </span>
+                        <span className="truncate font-medium text-slate-900">{qp.label}</span>
+                        <span className={`rounded border px-1.5 py-0.5 text-[10px] font-medium shrink-0 ${statusMeta.cls}`}>
+                          {statusMeta.label}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-600 tabular-nums shrink-0">
+                        <span>найдено: {qp.foundCount}</span>
+                        <span aria-hidden="true" className="text-slate-300">·</span>
+                        <span className="text-slate-900 font-medium">собрано: {qp.collectedCount}</span>
+                        {qp.duplicatesSkipped > 0 && (
+                          <>
+                            <span aria-hidden="true" className="text-slate-300">·</span>
+                            <span className="text-slate-500">дублей: {qp.duplicatesSkipped}</span>
+                          </>
+                        )}
+                        {qp.failedCount > 0 && (
+                          <>
+                            <span aria-hidden="true" className="text-slate-300">·</span>
+                            <span className="text-red-700">ошибок: {qp.failedCount}</span>
+                          </>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
           </div>
 
           <button
             type="button"
             onClick={onStopJob}
-            disabled={activeJob.status === 'stopping'}
-            className="inline-flex items-center justify-center gap-1.5 rounded-md border border-red-300 bg-white px-3.5 py-2 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-center"
+            title={
+              activeJob.status === 'stopping'
+                ? 'Нажмите ещё раз, чтобы немедленно сбросить задачу, если внешний API не отвечает'
+                : 'Остановить задачу и сохранить уже полученные данные'
+            }
+            className="inline-flex items-center justify-center gap-1.5 rounded-md border border-red-300 bg-white px-3.5 py-2 text-xs font-medium text-red-700 hover:bg-red-50 whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-center"
           >
             <Square className="h-3.5 w-3.5 fill-current" />
-            {activeJob.status === 'stopping' ? 'Остановка…' : 'Стоп (сохранить собранное)'}
+            {activeJob.status === 'stopping' ? 'Остановить принудительно' : 'Стоп (сохранить собранное)'}
           </button>
         </div>
       </section>
@@ -109,7 +176,7 @@ export function IncompleteBanner({
 
   if (stalePromptCount > 0) {
     warnings.push(
-      `Найдено ${stalePromptCount} вакансий, разобранных предыдущей версией правил (обновлены правила разбора терминов вроде «1С», «.NET», «44-ФЗ», «TCP/IP стек» и добавлен поиск разговорных/ATS-ключевиков для резюме). Рекомендуется разобрать их заново.`,
+      `Найдено ${stalePromptCount} вакансий, разобранных старой версией правил (PROMPT_VERSION). В них могут оставаться выдуманные ИИ слова, которых нет в тексте описания, или устаревшие уровни. Рекомендуется разобрать их заново.`,
     );
   }
 
@@ -178,6 +245,14 @@ export function IncompleteBanner({
                     {text}
                   </p>
                 ))}
+                {selectedModel && (stalePromptCount > 0 || analytics.failedVacancies > 0 || analytics.pendingVacancies > 0) && (
+                  <p className="text-[11px] text-slate-600">
+                    Запуск из баннера пойдёт на выбранной модели:{' '}
+                    <span className="font-mono font-medium text-slate-800">
+                      {getProviderForModel(selectedModel) === 'groq' ? 'Groq' : 'Gemini'} · {selectedModel}
+                    </span>
+                  </p>
+                )}
               </div>
             </div>
 
@@ -185,6 +260,7 @@ export function IncompleteBanner({
               {stalePromptCount > 0 && onReanalyzeStale && (
                 <button
                   type="button"
+                  title={selectedModel ? `Запустить на ${selectedModel}` : undefined}
                   onClick={onReanalyzeStale}
                   className="inline-flex items-center gap-1.5 rounded-md border border-amber-400 bg-white px-3 py-1.5 text-xs font-medium text-amber-950 hover:bg-amber-100/60 whitespace-nowrap shrink-0 cursor-pointer"
                 >
@@ -195,6 +271,7 @@ export function IncompleteBanner({
               {analytics.failedVacancies > 0 && (
                 <button
                   type="button"
+                  title={selectedModel ? `Повторить на ${selectedModel}` : undefined}
                   onClick={onRetryFailed}
                   className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-900 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
                 >
@@ -205,6 +282,7 @@ export function IncompleteBanner({
               {analytics.pendingVacancies > 0 && (
                 <button
                   type="button"
+                  title={selectedModel ? `Разобрать на ${selectedModel}` : undefined}
                   onClick={onAnalyzePending}
                   className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap shrink-0 cursor-pointer"
                 >

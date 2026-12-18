@@ -95,13 +95,18 @@ export function ResumeCompareView({
     }
   }
 
-  const requiredKeywords = useMemo(
-    () => analytics.textKeywords.filter((k) => k.requiredCount > 0),
+  const skillKeywords = useMemo(
+    () => analytics.textKeywords.filter((k) => k.group !== 'conditions'),
     [analytics.textKeywords],
   );
+
+  const requiredKeywords = useMemo(
+    () => skillKeywords.filter((k) => k.requiredCount > 0),
+    [skillKeywords],
+  );
   const plusOnlyKeywords = useMemo(
-    () => analytics.textKeywords.filter((k) => k.requiredCount === 0 && k.plusCount > 0),
-    [analytics.textKeywords],
+    () => skillKeywords.filter((k) => k.requiredCount === 0 && k.plusCount > 0),
+    [skillKeywords],
   );
 
   // Separate counts: "Похоже, проверь" is NEVER counted inside "Есть"
@@ -128,7 +133,7 @@ export function ResumeCompareView({
     }> = [];
 
     if (sourceFilter === 'all' || sourceFilter === 'text') {
-      for (const kw of analytics.textKeywords) {
+      for (const kw of skillKeywords) {
         if (kw.resumeStatus !== 'similar') continue;
         if (groupFilter !== 'all' && kw.group !== groupFilter) continue;
         rows.push({
@@ -174,7 +179,7 @@ export function ResumeCompareView({
         b.vacancyCount - a.vacancyCount ||
         a.term.localeCompare(b.term, 'ru'),
     );
-  }, [analytics.textKeywords, analytics.hhTags, sourceFilter, groupFilter]);
+  }, [skillKeywords, analytics.hhTags, sourceFilter, groupFilter]);
 
   const missingItems = useMemo(() => {
     const rows: Array<{
@@ -191,7 +196,7 @@ export function ResumeCompareView({
     }> = [];
 
     if (sourceFilter === 'all' || sourceFilter === 'text') {
-      for (const kw of analytics.textKeywords) {
+      for (const kw of skillKeywords) {
         if (kw.resumeStatus !== 'absent') continue;
         if (groupFilter !== 'all' && kw.group !== groupFilter) continue;
         rows.push({
@@ -235,7 +240,7 @@ export function ResumeCompareView({
         b.vacancyCount - a.vacancyCount ||
         a.term.localeCompare(b.term, 'ru'),
     );
-  }, [analytics.textKeywords, analytics.hhTags, sourceFilter, groupFilter]);
+  }, [skillKeywords, analytics.hhTags, sourceFilter, groupFilter]);
 
   const matchedItems = useMemo(() => {
     const rows: Array<{
@@ -252,7 +257,7 @@ export function ResumeCompareView({
     }> = [];
 
     if (sourceFilter === 'all' || sourceFilter === 'text') {
-      for (const kw of analytics.textKeywords) {
+      for (const kw of skillKeywords) {
         if (kw.resumeStatus !== 'present') continue;
         if (groupFilter !== 'all' && kw.group !== groupFilter) continue;
         rows.push({
@@ -291,7 +296,7 @@ export function ResumeCompareView({
     }
 
     return rows.sort((a, b) => b.vacancyCount - a.vacancyCount || a.term.localeCompare(b.term, 'ru'));
-  }, [analytics.textKeywords, analytics.hhTags, sourceFilter, groupFilter]);
+  }, [skillKeywords, analytics.hhTags, sourceFilter, groupFilter]);
 
   const calcPct = (count: number, total: number) => (total ? Math.round((count / total) * 100) : 0);
 

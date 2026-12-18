@@ -3,28 +3,38 @@ import {
   ChevronDown,
   ChevronRight,
   Columns2,
+  Copy,
   Database,
   ExternalLink,
   FileText,
   Link2,
   List,
   Play,
+  Plus,
   RefreshCw,
   Search,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   fetchAnalysisEstimate,
   fetchHhAreasApi,
   fetchHhSuggestionsApi,
+  previewHhSearchApi,
+  type HhSearchPreviewGroup,
+  type HhSearchPreviewItem,
 } from '../lib/api';
 import { logClientAction } from '../lib/clientLogger';
 import {
   AI_MODEL_OPTIONS,
   HH_EXPERIENCE_OPTIONS,
   KEYWORD_GROUP_LABELS,
+  KEYWORD_GROUP_ORDER,
   MAX_DESCRIPTION_CHARS,
+  MAX_SEARCH_QUERIES,
   REQUIREMENT_LEVEL_LABELS,
+  formatSearchQueryLabel,
+  getExperienceLabel,
   getProviderForModel,
 } from '../shared/constants';
 import type {
@@ -35,6 +45,7 @@ import type {
   AnalyticsSummary,
   AnalyzeRequestPayload,
   CollectRequestPayload,
+  CollectSearchQueryItem,
   GeminiUsageSnapshot,
   HhAreaNode,
   HhSuggestion,
@@ -55,8 +66,14 @@ interface CollectorViewProps {
   aiCacheCount: number;
   geminiConfigured: boolean;
   groqConfigured: boolean;
-  geminiModel: string;
+  selectedModel: AllowedGeminiModel;
+  batchSize: number;
+  delaySec: number;
   geminiUsage: GeminiUsageSnapshot | null;
+  onSelectModel: (model: AllowedGeminiModel) => void;
+  onSelectProvider: (provider: AiProvider) => void;
+  onChangeBatchSize: (size: number) => void;
+  onChangeDelaySec: (sec: number) => void;
   onStartCollect: (payload: CollectRequestPayload) => Promise<void>;
   onAddManual: (payload: ManualVacancyPayload) => Promise<void>;
   onDeleteVacancy: (id: string) => Promise<void>;
@@ -84,8 +101,14 @@ export function CollectorView({
   aiCacheCount,
   geminiConfigured,
   groqConfigured,
-  geminiModel,
+  selectedModel,
+  batchSize,
+  delaySec,
   geminiUsage,
+  onSelectModel,
+  onSelectProvider,
+  onChangeBatchSize,
+  onChangeDelaySec,
   onStartCollect,
   onAddManual,
   onDeleteVacancy,
@@ -101,23 +124,30 @@ export function CollectorView({
   const [formError, setFormError] = useState<string | null>(null);
   const [formSuccess, setFormSuccess] = useState<string | null>(null);
 
-  // Search form
-  const [query, setQuery] = useState('');
+  // Multi-query search form (up to MAX_SEARCH_QUERIES = 6 rows)
+  const nextRowSeqRef = useRef(2);
+  const [queryRows, setQueryRows] = useState<Array<{ id: string; query: string; experience: string; limit: number }>>([
+    { id: 'q-1', query: '', experience: 'between3And6', limit: 15 },
+  ]);
   const [selectedAreas, setSelectedAreas] = useState<string[]>(['1']);
   const [areasTree, setAreasTree] = useState<HhAreaNode[]>([]);
   const [areasLoading, setAreasLoading] = useState(false);
-  const [experience, setExperience] = useState('between3And6');
-  const [limit, setLimit] = useState(15);
   const [includeSimilar, setIncludeSimilar] = useState(false);
   const [similarLimit, setSimilarLimit] = useState(10);
 
-  // Live hh.ru autocomplete suggestions
+  // Live hh.ru autocomplete suggestions per active row
+  const [activeSuggestRowId, setActiveSuggestRowId] = useState<string | null>(null);
   const [suggestions, setSuggestions] = useState<HhSuggestion[]>([]);
   const [suggestOpen, setSuggestOpen] = useState(false);
   const [suggestLoading, setSuggestLoading] = useState(false);
   const [activeSuggestIndex, setActiveSuggestIndex] = useState(-1);
-  const suggestBoxRef = useRef<HTMLDivElement | null>(null);
+  const suggestContainerRef = useRef<HTMLDivElement | null>(null);
   const skipNextSuggestRef = useRef(false);
+
+  const activeSuggestQuery = useMemo(() => {
+    if (!activeSuggestRowId) return '';
+    return queryRows.find((r) => r.id === activeSuggestRowId)?.query ?? '';
+  }, [activeSuggestRowId, queryRows]);
 
   // URLs form
   const [urlsText, setUrlsText] = useState('');
@@ -133,11 +163,7 @@ export function CollectorView({
   const [manualSkills, setManualSkills] = useState('');
   const [manualDescription, setManualDescription] = useState('');
 
-  // AI batch config & pre-flight budget (Gemini + Groq)
-  const initialModelOption = AI_MODEL_OPTIONS.find((m) => m.id === geminiModel) ?? AI_MODEL_OPTIONS[0];
-  const [selectedModel, setSelectedModel] = useState<AllowedGeminiModel>(initialModelOption.id);
-  const [batchSize, setBatchSize] = useState(initialModelOption.recommendedBatchSize);
-  const [delaySec, setDelaySec] = useState(initialModelOption.recommendedDelaySec);
+  // AI batch config & pre-flight budget (Gemini + Groq, controlled by App)
   const [estimate, setEstimate] = useState<AnalysisEstimate | null>(null);
   const [probingModel, setProbingModel] = useState<AllowedGeminiModel | null>(null);
   const [probeFeedback, setProbeFeedback] = useState<{ ok: boolean; message: string } | null>(null);
@@ -149,24 +175,13 @@ export function CollectorView({
   );
 
   function handleSelectModel(nextModel: AllowedGeminiModel) {
-    const prevProvider = getProviderForModel(selectedModel);
-    const nextOption = AI_MODEL_OPTIONS.find((m) => m.id === nextModel) ?? AI_MODEL_OPTIONS[0];
-    setSelectedModel(nextModel);
     setProbeFeedback(null);
-    if (prevProvider !== nextOption.provider) {
-      setBatchSize(nextOption.recommendedBatchSize);
-      setDelaySec(nextOption.recommendedDelaySec);
-    }
-    logClientAction('ui.gemini.model.change', `Выбрана модель ИИ (${nextOption.provider}): ${nextModel}.`, {
-      category: 'gemini',
-      details: { provider: nextOption.provider, model: nextModel },
-    });
+    onSelectModel(nextModel);
   }
 
   function handleSelectProvider(nextProvider: AiProvider) {
-    if (nextProvider === selectedProvider) return;
-    const defaultOpt = AI_MODEL_OPTIONS.find((m) => m.provider === nextProvider) ?? AI_MODEL_OPTIONS[0];
-    handleSelectModel(defaultOpt.id);
+    setProbeFeedback(null);
+    onSelectProvider(nextProvider);
   }
 
   // Collected vacancies table controls
@@ -174,9 +189,21 @@ export function CollectorView({
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [pendingCollectPayload, setPendingCollectPayload] = useState<CollectRequestPayload | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewState, setPreviewState] = useState<{
+    items: HhSearchPreviewItem[];
+    groups: HhSearchPreviewGroup[];
+    selectedIds: Set<string>;
+    payload: CollectRequestPayload;
+    warning?: string;
+  } | null>(null);
 
   const isBusy = Boolean(activeJob && (activeJob.status === 'running' || activeJob.status === 'stopping'));
   const pendingOrFailedCount = analytics.pendingVacancies + analytics.failedVacancies;
+  const analyzableVacancyIds = useMemo(
+    () => vacancies.filter((v) => v.description.trim().length > 0).map((v) => v.id),
+    [vacancies],
+  );
 
   const { primaryCount, similarCount } = useMemo(() => {
     let primary = 0;
@@ -186,6 +213,36 @@ export function CollectorView({
       else primary += 1;
     }
     return { primaryCount: primary, similarCount: similar };
+  }, [vacancies]);
+
+  const { hasQueryGroups, vacancyGroups } = useMemo(() => {
+    const hasGroups = vacancies.some((v) => Boolean(v.searchQueryLabel || v.searchQuery));
+    if (!hasGroups) {
+      return {
+        hasQueryGroups: false,
+        vacancyGroups: [{ key: '__all__', order: 0, label: '', items: vacancies }],
+      };
+    }
+    const map = new Map<string, { key: string; order: number; label: string; items: Vacancy[] }>();
+    for (const v of vacancies) {
+      const label = (v.searchQueryLabel || v.searchQuery || '').trim();
+      const key = label ? `q:${v.searchQueryIndex ?? 999}:${label}` : '__manual__';
+      const existing = map.get(key);
+      if (existing) {
+        existing.items.push(v);
+      } else {
+        map.set(key, {
+          key,
+          order: label ? (v.searchQueryIndex ?? 999) : 10000,
+          label: label || 'Без поискового запроса / вручную',
+          items: [v],
+        });
+      }
+    }
+    return {
+      hasQueryGroups: true,
+      vacancyGroups: Array.from(map.values()).sort((a, b) => a.order - b.order),
+    };
   }, [vacancies]);
 
   // Load hierarchical hh.ru areas tree once
@@ -209,9 +266,10 @@ export function CollectorView({
     };
   }, []);
 
-  // Debounced live hh.ru search suggestions
+  // Debounced live hh.ru search suggestions for whichever query row is active
   useEffect(() => {
-    const trimmed = query.trim();
+    const trimmed = activeSuggestQuery.trim();
+    if (!activeSuggestRowId) return;
     if (skipNextSuggestRef.current) {
       skipNextSuggestRef.current = false;
       return;
@@ -250,13 +308,13 @@ export function CollectorView({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [query]);
+  }, [activeSuggestQuery, activeSuggestRowId]);
 
   // Close suggestions dropdown on outside click
   useEffect(() => {
     if (!suggestOpen) return;
     function handleOutside(e: MouseEvent) {
-      if (suggestBoxRef.current && !suggestBoxRef.current.contains(e.target as Node)) {
+      if (suggestContainerRef.current && !suggestContainerRef.current.contains(e.target as Node)) {
         setSuggestOpen(false);
       }
     }
@@ -264,9 +322,9 @@ export function CollectorView({
     return () => document.removeEventListener('mousedown', handleOutside);
   }, [suggestOpen]);
 
-  function applySuggestion(text: string) {
+  function applySuggestion(rowId: string, text: string) {
     skipNextSuggestRef.current = true;
-    setQuery(text);
+    setQueryRows((prev) => prev.map((r) => (r.id === rowId ? { ...r, query: text } : r)));
     setSuggestOpen(false);
     setActiveSuggestIndex(-1);
     logClientAction('ui.hh.suggest.pick', `Выбрана подсказка поиска hh.ru: «${text}».`, {
@@ -275,8 +333,8 @@ export function CollectorView({
     });
   }
 
-  function handleQueryKeyDown(e: KeyboardEvent<HTMLInputElement>) {
-    if (!suggestOpen || suggestions.length === 0) return;
+  function handleQueryKeyDown(rowId: string, e: KeyboardEvent<HTMLInputElement>) {
+    if (!suggestOpen || activeSuggestRowId !== rowId || suggestions.length === 0) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       setActiveSuggestIndex((prev) => (prev + 1) % suggestions.length);
@@ -285,24 +343,68 @@ export function CollectorView({
       setActiveSuggestIndex((prev) => (prev <= 0 ? suggestions.length - 1 : prev - 1));
     } else if (e.key === 'Enter' && activeSuggestIndex >= 0 && suggestions[activeSuggestIndex]) {
       e.preventDefault();
-      applySuggestion(suggestions[activeSuggestIndex].text);
+      applySuggestion(rowId, suggestions[activeSuggestIndex].text);
     } else if (e.key === 'Escape') {
       setSuggestOpen(false);
       setActiveSuggestIndex(-1);
     }
   }
 
+  function handleAddQueryRow() {
+    setQueryRows((prev) => {
+      if (prev.length >= MAX_SEARCH_QUERIES) return prev;
+      const id = `q-${nextRowSeqRef.current}`;
+      nextRowSeqRef.current += 1;
+      const last = prev[prev.length - 1];
+      return [...prev, { id, query: '', experience: last?.experience ?? 'between1And3', limit: last?.limit ?? 15 }];
+    });
+  }
+
+  function handleDuplicateQueryRow(row: { id: string; query: string; experience: string; limit: number }) {
+    setQueryRows((prev) => {
+      if (prev.length >= MAX_SEARCH_QUERIES) return prev;
+      const id = `q-${nextRowSeqRef.current}`;
+      nextRowSeqRef.current += 1;
+      const idx = prev.findIndex((r) => r.id === row.id);
+      const copy = { id, query: row.query, experience: row.experience, limit: row.limit };
+      const next = [...prev];
+      next.splice(idx + 1, 0, copy);
+      return next;
+    });
+  }
+
+  function handleRemoveQueryRow(rowId: string) {
+    setQueryRows((prev) => {
+      if (prev.length <= 1) return prev;
+      return prev.filter((r) => r.id !== rowId);
+    });
+    if (activeSuggestRowId === rowId) {
+      setActiveSuggestRowId(null);
+      setSuggestOpen(false);
+      setSuggestions([]);
+    }
+  }
+
   useEffect(() => {
     let cancelled = false;
-    if (pendingOrFailedCount === 0) {
+    if (analyzableVacancyIds.length === 0) {
       setEstimate(null);
       return;
     }
-    fetchAnalysisEstimate({
-      onlyFailedOrPending: true,
-      batchSize,
-      model: selectedModel,
-    })
+    const payload: AnalyzeRequestPayload =
+      pendingOrFailedCount > 0
+        ? {
+            onlyFailedOrPending: true,
+            batchSize,
+            model: selectedModel,
+          }
+        : {
+            vacancyIds: analyzableVacancyIds,
+            forceReanalyze: true,
+            batchSize,
+            model: selectedModel,
+          };
+    fetchAnalysisEstimate(payload)
       .then((res) => {
         if (!cancelled) setEstimate(res.estimate);
       })
@@ -312,7 +414,7 @@ export function CollectorView({
     return () => {
       cancelled = true;
     };
-  }, [selectedModel, batchSize, pendingOrFailedCount, aiCacheCount, geminiUsage, vacancies.length]);
+  }, [selectedModel, batchSize, pendingOrFailedCount, analyzableVacancyIds, aiCacheCount, geminiUsage]);
 
   async function handleProbeModel(model: AllowedGeminiModel) {
     setProbingModel(model);
@@ -334,6 +436,7 @@ export function CollectorView({
     setFormError(null);
     setFormSuccess(null);
     setPendingCollectPayload(null);
+    setPreviewState(null);
     try {
       await onStartCollect(payload);
     } catch (err) {
@@ -346,24 +449,123 @@ export function CollectorView({
     setFormError(null);
     setFormSuccess(null);
     setSuggestOpen(false);
-    if (!query.trim()) {
-      setFormError('Введите поисковый запрос, например: «Frontend разработчик» или «Аналитик данных».');
+    setPendingCollectPayload(null);
+
+    const filledQueries: CollectSearchQueryItem[] = queryRows
+      .filter((r) => r.query.trim().length > 0)
+      .slice(0, MAX_SEARCH_QUERIES)
+      .map((r) => ({
+        id: r.id,
+        query: r.query.trim(),
+        experience: r.experience,
+        limit: Math.max(1, Math.min(50, r.limit || 10)),
+      }));
+
+    if (filledQueries.length === 0) {
+      setFormError('Введите хотя бы один поисковый запрос, например: «backend python» или «разработчик go».');
       return;
     }
+
+    const first = filledQueries[0];
     const payload: CollectRequestPayload = {
       mode: 'search',
-      query: query.trim(),
+      query: first.query,
+      queries: filledQueries,
       areas: selectedAreas,
-      experience,
-      limit: Math.max(1, Math.min(50, limit || 10)),
+      experience: first.experience,
+      limit: first.limit,
       includeSimilar,
       similarLimit: includeSimilar ? Math.max(1, Math.min(50, similarLimit || 10)) : 0,
     };
-    if (vacancies.length > 0) {
-      setPendingCollectPayload(payload);
+
+    setPreviewLoading(true);
+    try {
+      const res = await previewHhSearchApi({
+        queries: filledQueries,
+        areas: payload.areas,
+      });
+      const items = Array.isArray(res.items) ? res.items : [];
+      if (items.length === 0) {
+        setFormError(
+          res.warning || 'По указанным запросам hh.ru не вернул вакансий. Попробуйте уточнить запросы или изменить регион.',
+        );
+        return;
+      }
+      const groups: HhSearchPreviewGroup[] =
+        Array.isArray(res.groups) && res.groups.length > 0
+          ? res.groups
+          : [
+              {
+                index: 1,
+                query: first.query,
+                experience: first.experience,
+                experienceLabel: getExperienceLabel(first.experience),
+                label: formatSearchQueryLabel(first.query, first.experience),
+                items,
+                duplicatesSkipped: 0,
+              },
+            ];
+
+      setPreviewState({
+        items,
+        groups,
+        selectedIds: new Set(items.map((item) => item.hhId)),
+        payload,
+        warning: res.warning,
+      });
+      logClientAction(
+        'ui.hh.preview',
+        `Предпросмотр поиска hh.ru (${filledQueries.length} зап.): найдено ${items.length} уникальных вакансий.`,
+        {
+          category: 'hh',
+          details: { queriesCount: filledQueries.length, found: items.length },
+        },
+      );
+    } catch (err) {
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : 'Не удалось получить список названий с hh.ru для предпросмотра.',
+      );
+    } finally {
+      setPreviewLoading(false);
+    }
+  }
+
+  async function handleConfirmPreviewSelection() {
+    if (!previewState) return;
+    const selectedQueries: CollectSearchQueryItem[] = [];
+    for (const grp of previewState.groups) {
+      const ids = grp.items
+        .filter((item) => previewState.selectedIds.has(item.hhId))
+        .map((item) => item.hhId);
+      if (ids.length === 0) continue;
+      selectedQueries.push({
+        query: grp.query,
+        experience: grp.experience,
+        limit: ids.length,
+        selectedHhIds: ids,
+      });
+    }
+
+    const totalSelectedIds = selectedQueries.flatMap((q) => q.selectedHhIds ?? []);
+    if (totalSelectedIds.length === 0) {
+      setFormError('Отметьте хотя бы одну вакансию для сбора.');
       return;
     }
-    await executeCollect(payload);
+
+    const finalPayload: CollectRequestPayload = {
+      ...previewState.payload,
+      query: selectedQueries[0].query,
+      experience: selectedQueries[0].experience,
+      queries: selectedQueries,
+      selectedHhIds: selectedQueries.length === 1 ? selectedQueries[0].selectedHhIds : undefined,
+    };
+    if (vacancies.length > 0) {
+      setPendingCollectPayload(finalPayload);
+      return;
+    }
+    await executeCollect(finalPayload);
   }
 
   async function handleUrlsSubmit(e: FormEvent) {
@@ -554,85 +756,373 @@ export function CollectorView({
             </div>
           )}
 
+          {previewState && !pendingCollectPayload && (
+            <div
+              role="region"
+              aria-label="Предпросмотр найденных вакансий перед сбором"
+              className="mb-4 rounded-md border border-slate-300 bg-slate-50/80 p-4 text-xs text-slate-900 space-y-3"
+            >
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                <div className="min-w-0 flex-1">
+                  <p className="font-semibold text-slate-900">
+                    Проверьте названия вакансий перед сбором ({previewState.selectedIds.size} из {previewState.items.length} выбрано)
+                  </p>
+                  <p className="mt-0.5 text-slate-600">
+                    Снимите галочки с непрофильных ролей. Дубли между запросами уже отфильтрованы (оставлены в первом подходящем запросе).
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPreviewState((prev) =>
+                        prev ? { ...prev, selectedIds: new Set(prev.items.map((i) => i.hhId)) } : prev,
+                      )
+                    }
+                    className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+                  >
+                    Выбрать все
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPreviewState((prev) => (prev ? { ...prev, selectedIds: new Set() } : prev))
+                    }
+                    className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+                  >
+                    Снять все
+                  </button>
+                </div>
+              </div>
+
+              {previewState.warning && (
+                <div className="rounded border border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-900">
+                  {previewState.warning}
+                </div>
+              )}
+
+              <div className="max-h-80 overflow-y-auto rounded border border-slate-200 bg-white divide-y divide-slate-200">
+                {previewState.groups.map((grp) => {
+                  const groupSelectedCount = grp.items.filter((i) => previewState.selectedIds.has(i.hhId)).length;
+                  const allInGroupSelected = grp.items.length > 0 && groupSelectedCount === grp.items.length;
+                  return (
+                    <div key={`${grp.index}-${grp.label}`}>
+                      <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 bg-slate-100 px-3 py-1.5 border-b border-slate-200">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <span className="font-semibold text-slate-900">
+                            Запрос {grp.index}: {grp.label}
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-600 tabular-nums">
+                            ({groupSelectedCount} / {grp.items.length} шт.)
+                          </span>
+                          {grp.duplicatesSkipped > 0 && (
+                            <span className="text-[11px] text-slate-500">
+                              дублей пропущено: {grp.duplicatesSkipped}
+                            </span>
+                          )}
+                          {grp.error && (
+                            <span className="text-[11px] text-red-700">
+                              ошибка: {grp.error}
+                            </span>
+                          )}
+                        </div>
+                        {grp.items.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPreviewState((prev) => {
+                                if (!prev) return prev;
+                                const next = new Set(prev.selectedIds);
+                                for (const item of grp.items) {
+                                  if (allInGroupSelected) next.delete(item.hhId);
+                                  else next.add(item.hhId);
+                                }
+                                return { ...prev, selectedIds: next };
+                              });
+                            }}
+                            className="text-[11px] font-medium text-blue-700 hover:underline shrink-0 cursor-pointer"
+                          >
+                            {allInGroupSelected ? 'Снять группу' : 'Выбрать группу'}
+                          </button>
+                        )}
+                      </div>
+
+                      {grp.items.length === 0 ? (
+                        <div className="px-3 py-2 text-[11px] text-slate-500">
+                          {grp.error ? 'Не удалось получить выдачу по этому запросу.' : 'Новых уникальных вакансий по этому запросу нет.'}
+                        </div>
+                      ) : (
+                        <ul className="divide-y divide-slate-100">
+                          {grp.items.map((item) => {
+                            const checked = previewState.selectedIds.has(item.hhId);
+                            return (
+                              <li key={item.hhId} className="flex items-start gap-2.5 px-3 py-2 hover:bg-slate-50">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) => {
+                                    const isChecked = e.target.checked;
+                                    setPreviewState((prev) => {
+                                      if (!prev) return prev;
+                                      const next = new Set(prev.selectedIds);
+                                      if (isChecked) next.add(item.hhId);
+                                      else next.delete(item.hhId);
+                                      return { ...prev, selectedIds: next };
+                                    });
+                                  }}
+                                  className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-blue-700 focus:ring-blue-600 cursor-pointer"
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <div className="font-medium text-slate-900">{item.title}</div>
+                                  {(item.company || item.area || item.salary) && (
+                                    <div className="text-[11px] text-slate-500">
+                                      {[item.company, item.area, item.salary].filter(Boolean).join(' · ')}
+                                    </div>
+                                  )}
+                                </div>
+                                {item.url && item.url.startsWith('https://') && (
+                                  <a
+                                    href={item.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="text-[11px] text-blue-700 hover:underline shrink-0"
+                                  >
+                                    hh.ru
+                                  </a>
+                                )}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isBusy || previewState.selectedIds.size === 0}
+                  onClick={() => void handleConfirmPreviewSelection()}
+                  className="rounded-md bg-blue-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+                >
+                  Собрать выбранные ({previewState.selectedIds.size})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewState(null)}
+                  className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+                >
+                  Отмена
+                </button>
+              </div>
+            </div>
+          )}
+
           {tab === 'search' && (
             <form onSubmit={handleSearchSubmit} className="space-y-4">
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-12">
-                <div ref={suggestBoxRef} className="relative md:col-span-5">
-                  <div className="flex items-center justify-between">
-                    <label htmlFor="hh-query" className="block text-xs font-medium text-slate-700">
-                      Поисковый запрос
-                    </label>
-                    {suggestLoading && (
-                      <span className="text-[11px] text-slate-400">подсказки hh.ru…</span>
-                    )}
-                  </div>
-                  <input
-                    id="hh-query"
-                    type="text"
-                    role="combobox"
-                    aria-autocomplete="list"
-                    aria-expanded={suggestOpen && suggestions.length > 0}
-                    aria-controls="hh-query-suggestions"
-                    autoComplete="off"
-                    value={query}
-                    onFocus={() => {
-                      if (suggestions.length > 0) setSuggestOpen(true);
-                    }}
-                    onChange={(e) => setQuery(e.target.value)}
-                    onKeyDown={handleQueryKeyDown}
-                    placeholder="Начните вводить, например: Frontend или Python…"
-                    className="mt-1.5 w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
-                  />
+              <div className="rounded-md border border-amber-200 bg-amber-50/70 px-3.5 py-2 text-xs text-amber-950">
+                <strong>Совет:</strong> можно добавить до {MAX_SEARCH_QUERIES} запросов подряд (кнопка «+ Добавить запрос» или копия строки для другого опыта) и собрать их одной кнопкой в одну таблицу с разделителями и в Excel — чтобы сразу прогнать ИИ-разбор по всей выборке. Помните: смешение разных профессий влияет на общую частоту навыков.
+              </div>
 
-                  {suggestOpen && suggestions.length > 0 && (
-                    <ul
-                      id="hh-query-suggestions"
-                      role="listbox"
-                      aria-label="Подсказки реальных вакансий и запросов hh.ru"
-                      className="absolute left-0 right-0 z-30 mt-1 max-h-64 overflow-y-auto rounded-md border border-slate-200 bg-white py-1 shadow-lg"
+              <div ref={suggestContainerRef} className="space-y-2.5">
+                {queryRows.map((row, rowIdx) => {
+                  const isSuggestActiveForRow =
+                    suggestOpen && activeSuggestRowId === row.id && suggestions.length > 0;
+                  return (
+                    <div
+                      key={row.id}
+                      className="grid grid-cols-1 gap-3 rounded-md border border-slate-200 bg-slate-50/50 p-3 md:grid-cols-[minmax(0,1fr)_200px_110px_auto] md:items-end"
                     >
-                      {suggestions.map((item, idx) => {
-                        const isActive = idx === activeSuggestIndex;
-                        return (
-                          <li
-                            key={`${item.kind}-${item.text}`}
-                            role="option"
-                            aria-selected={isActive}
+                      <div className="relative min-w-0">
+                        <div className="flex items-center justify-between">
+                          <label
+                            htmlFor={`hh-query-${row.id}`}
+                            className="block text-xs font-medium text-slate-700"
                           >
-                            <button
-                              type="button"
-                              onMouseDown={(e) => {
-                                e.preventDefault();
-                                applySuggestion(item.text);
-                              }}
-                              onMouseEnter={() => setActiveSuggestIndex(idx)}
-                              className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition-colors cursor-pointer ${
-                                isActive
-                                  ? 'bg-blue-50 text-blue-900'
-                                  : 'text-slate-800 hover:bg-slate-50'
-                              }`}
-                            >
-                              <span className="truncate font-medium">{item.text}</span>
-                              <span
-                                className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${
-                                  item.kind === 'position'
-                                    ? 'bg-slate-100 text-slate-600'
-                                    : 'bg-blue-50 text-blue-700'
-                                }`}
-                              >
-                                {item.kind === 'position' ? 'Должность' : 'Запрос hh'}
-                              </span>
-                            </button>
-                          </li>
-                        );
-                      })}
-                    </ul>
+                            Запрос {rowIdx + 1}
+                          </label>
+                          {suggestLoading && activeSuggestRowId === row.id && (
+                            <span className="text-[11px] text-slate-400">подсказки hh.ru…</span>
+                          )}
+                        </div>
+                        <input
+                          id={`hh-query-${row.id}`}
+                          type="text"
+                          role="combobox"
+                          aria-autocomplete="list"
+                          aria-expanded={isSuggestActiveForRow}
+                          aria-controls={`hh-query-suggestions-${row.id}`}
+                          autoComplete="off"
+                          value={row.query}
+                          onFocus={() => {
+                            setActiveSuggestRowId(row.id);
+                            if (activeSuggestRowId === row.id && suggestions.length > 0) {
+                              setSuggestOpen(true);
+                            }
+                          }}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setActiveSuggestRowId(row.id);
+                            setQueryRows((prev) =>
+                              prev.map((r) => (r.id === row.id ? { ...r, query: val } : r)),
+                            );
+                          }}
+                          onKeyDown={(e) => handleQueryKeyDown(row.id, e)}
+                          placeholder={
+                            rowIdx === 0
+                              ? 'Например: backend python'
+                              : 'Например: разработчик на go'
+                          }
+                          className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                        />
+
+                        {isSuggestActiveForRow && (
+                          <ul
+                            id={`hh-query-suggestions-${row.id}`}
+                            role="listbox"
+                            aria-label="Подсказки реальных вакансий и запросов hh.ru"
+                            className="absolute left-0 right-0 z-30 mt-1 max-h-64 overflow-y-auto rounded-md border border-slate-200 bg-white py-1 shadow-lg"
+                          >
+                            {suggestions.map((item, idx) => {
+                              const isActive = idx === activeSuggestIndex;
+                              return (
+                                <li
+                                  key={`${item.kind}-${item.text}`}
+                                  role="option"
+                                  aria-selected={isActive}
+                                >
+                                  <button
+                                    type="button"
+                                    onMouseDown={(e) => {
+                                      e.preventDefault();
+                                      applySuggestion(row.id, item.text);
+                                    }}
+                                    onMouseEnter={() => setActiveSuggestIndex(idx)}
+                                    className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                                      isActive
+                                        ? 'bg-blue-50 text-blue-900'
+                                        : 'text-slate-800 hover:bg-slate-50'
+                                    }`}
+                                  >
+                                    <span className="truncate font-medium">{item.text}</span>
+                                    <span
+                                      className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${
+                                        item.kind === 'position'
+                                          ? 'bg-slate-100 text-slate-600'
+                                          : 'bg-blue-50 text-blue-700'
+                                      }`}
+                                    >
+                                      {item.kind === 'position' ? 'Должность' : 'Запрос hh'}
+                                    </span>
+                                  </button>
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        )}
+                      </div>
+
+                      <div className="min-w-0">
+                        <label
+                          htmlFor={`hh-experience-${row.id}`}
+                          className="block text-xs font-medium text-slate-700"
+                        >
+                          Опыт работы
+                        </label>
+                        <select
+                          id={`hh-experience-${row.id}`}
+                          value={row.experience}
+                          onChange={(e) => {
+                            const exp = e.target.value;
+                            setQueryRows((prev) =>
+                              prev.map((r) => (r.id === row.id ? { ...r, experience: exp } : r)),
+                            );
+                          }}
+                          className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                        >
+                          {HH_EXPERIENCE_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="min-w-0">
+                        <label
+                          htmlFor={`hh-limit-${row.id}`}
+                          className="block text-xs font-medium text-slate-700"
+                        >
+                          Вакансий
+                        </label>
+                        <input
+                          id={`hh-limit-${row.id}`}
+                          type="number"
+                          min={1}
+                          max={50}
+                          value={row.limit}
+                          onChange={(e) => {
+                            const val = Math.max(1, Math.min(50, Number(e.target.value) || 1));
+                            setQueryRows((prev) =>
+                              prev.map((r) => (r.id === row.id ? { ...r, limit: val } : r)),
+                            );
+                          }}
+                          className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-sm tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-end gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={queryRows.length >= MAX_SEARCH_QUERIES}
+                          title="Дублировать строку (например, чтобы сменить только опыт)"
+                          aria-label={`Дублировать запрос ${rowIdx + 1}`}
+                          onClick={() => handleDuplicateQueryRow(row)}
+                          className="rounded-md border border-slate-200 bg-white p-2 text-slate-500 hover:border-slate-300 hover:text-slate-900 disabled:opacity-40 cursor-pointer"
+                        >
+                          <Copy className="h-4 w-4" />
+                        </button>
+                        {queryRows.length > 1 && (
+                          <button
+                            type="button"
+                            title="Удалить запрос"
+                            aria-label={`Удалить запрос ${rowIdx + 1}`}
+                            onClick={() => handleRemoveQueryRow(row.id)}
+                            className="rounded-md border border-slate-200 bg-white p-2 text-slate-500 hover:border-red-200 hover:bg-red-50 hover:text-red-700 cursor-pointer"
+                          >
+                            <X className="h-4 w-4" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-12 md:items-end">
+                <div className="md:col-span-5 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={queryRows.length >= MAX_SEARCH_QUERIES}
+                    onClick={handleAddQueryRow}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Добавить запрос
+                    <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                      ({queryRows.length} / {MAX_SEARCH_QUERIES})
+                    </span>
+                  </button>
+                  {queryRows.length >= MAX_SEARCH_QUERIES && (
+                    <span className="text-[11px] text-slate-500">Достигнут лимит {MAX_SEARCH_QUERIES} запросов</span>
                   )}
                 </div>
 
-                <div className="md:col-span-3">
+                <div className="md:col-span-7">
                   <span className="block text-xs font-medium text-slate-700 mb-1.5">
-                    Регионы, области и города
+                    Общие регионы, области и города (для всех запросов)
                   </span>
                   <RegionTreePicker
                     areasTree={areasTree}
@@ -645,39 +1135,6 @@ export function CollectorView({
                         details: { areaIds: nextIds },
                       });
                     }}
-                  />
-                </div>
-
-                <div className="md:col-span-2">
-                  <label htmlFor="hh-experience" className="block text-xs font-medium text-slate-700">
-                    Опыт
-                  </label>
-                  <select
-                    id="hh-experience"
-                    value={experience}
-                    onChange={(e) => setExperience(e.target.value)}
-                    className="mt-1.5 w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
-                  >
-                    {HH_EXPERIENCE_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="md:col-span-2">
-                  <label htmlFor="hh-limit" className="block text-xs font-medium text-slate-700">
-                    Основных вак.
-                  </label>
-                  <input
-                    id="hh-limit"
-                    type="number"
-                    min={1}
-                    max={50}
-                    value={limit}
-                    onChange={(e) => setLimit(Number(e.target.value) || 10)}
-                    className="mt-1.5 w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-sm tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
                   />
                 </div>
               </div>
@@ -711,16 +1168,20 @@ export function CollectorView({
 
                 <button
                   type="submit"
-                  disabled={isBusy}
+                  disabled={isBusy || previewLoading}
                   className="inline-flex items-center gap-2 rounded-md bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Search className="h-3.5 w-3.5" />
-                  Собрать с hh.ru
+                  {previewLoading
+                    ? `Поиск списка (${queryRows.filter((r) => r.query.trim()).length} зап.)…`
+                    : queryRows.filter((r) => r.query.trim()).length > 1
+                      ? `Проверить все запросы (${queryRows.filter((r) => r.query.trim()).length}) и собрать`
+                      : 'Проверить и собрать с hh.ru'}
                 </button>
               </div>
 
               <p className="text-xs text-slate-500 leading-relaxed">
-                Поиск обращается к веб-выдаче hh.ru с паузами и без обхода защиты. Похожие вакансии ищутся отдельно через подборку похожих hh.ru для найденных вакансий, а все внутренние теги ключевых навыков считываются со страницы каждой вакансии.
+                Запросы выполняются по очереди с паузами и без обхода защиты hh.ru. Дубли между запросами пропускаются автоматически, а все найденные вакансии попадают в одну таблицу (с разделителями по запросам) и экспортируются так же в Excel.
               </p>
             </form>
           )}
@@ -984,7 +1445,7 @@ export function CollectorView({
               <select
                 aria-label="Вакансий в одном пакете"
                 value={batchSize}
-                onChange={(e) => setBatchSize(Number(e.target.value))}
+                onChange={(e) => onChangeBatchSize(Number(e.target.value))}
                 className="rounded border border-slate-300 bg-white px-2 py-1.5 font-mono text-xs tabular-nums"
               >
                 <option value={1}>1 вак.</option>
@@ -1003,7 +1464,7 @@ export function CollectorView({
               <select
                 aria-label="Пауза между запросами"
                 value={delaySec}
-                onChange={(e) => setDelaySec(Number(e.target.value))}
+                onChange={(e) => onChangeDelaySec(Number(e.target.value))}
                 className="rounded border border-slate-300 bg-white px-2 py-1.5 font-mono text-xs tabular-nums"
               >
                 <option value={2}>2 сек</option>
@@ -1052,6 +1513,25 @@ export function CollectorView({
               <Play className="h-3.5 w-3.5" />
               Разобрать новые ({analytics.pendingVacancies + analytics.failedVacancies})
             </button>
+
+            <button
+              type="button"
+              disabled={isBusy || analyzableVacancyIds.length === 0}
+              title={`Запустить полный переразбор всех ${analyzableVacancyIds.length} вакансий с нуля на выбранной модели (${selectedModel}) для сравнения результатов`}
+              onClick={() =>
+                onStartAnalyze({
+                  vacancyIds: analyzableVacancyIds,
+                  forceReanalyze: true,
+                  batchSize,
+                  delayMs: Math.round(delaySec * 1000),
+                  model: selectedModel,
+                })
+              }
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Разобрать все заново ({analyzableVacancyIds.length})
+            </button>
           </div>
         </div>
 
@@ -1064,21 +1544,33 @@ export function CollectorView({
           geminiConfigured={geminiConfigured}
           groqConfigured={groqConfigured}
           isBusy={isBusy}
+          isFullReanalyzeEstimate={pendingOrFailedCount === 0 && analyzableVacancyIds.length > 0}
           probingModel={probingModel}
           probeFeedback={probeFeedback}
           onSelectModel={handleSelectModel}
-          onChangeBatchSize={setBatchSize}
+          onChangeBatchSize={onChangeBatchSize}
           onProbeModel={handleProbeModel}
           onUpdateLimit={onUpdateGeminiLimit}
           onResetUsage={onResetGeminiUsage}
           onStartCappedAnalyze={(maxRequests) =>
-            onStartAnalyze({
-              onlyFailedOrPending: true,
-              batchSize,
-              delayMs: Math.round(delaySec * 1000),
-              model: selectedModel,
-              maxRequests,
-            })
+            onStartAnalyze(
+              pendingOrFailedCount > 0
+                ? {
+                    onlyFailedOrPending: true,
+                    batchSize,
+                    delayMs: Math.round(delaySec * 1000),
+                    model: selectedModel,
+                    maxRequests,
+                  }
+                : {
+                    vacancyIds: analyzableVacancyIds,
+                    forceReanalyze: true,
+                    batchSize,
+                    delayMs: Math.round(delaySec * 1000),
+                    model: selectedModel,
+                    maxRequests,
+                  },
+            )
           }
         />
       </section>
@@ -1240,247 +1732,279 @@ export function CollectorView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {vacancies.map((v) => {
-                  const isOpen = expandedId === v.id;
-                  return (
-                    <Fragment key={v.id}>
-                      <tr className="hover:bg-slate-50/70 transition-colors">
-                        <td className="py-3 pl-5 pr-3 align-top">
-                          <div className="flex items-start gap-2 min-w-0">
-                            <button
-                              type="button"
-                              aria-expanded={isOpen}
-                              aria-label={`Показать детали вакансии «${v.title}»`}
-                              onClick={() => setExpandedId(isOpen ? null : v.id)}
-                              className="mt-0.5 rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 shrink-0 cursor-pointer"
-                            >
-                              {isOpen ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
-                            </button>
-                            <div className="min-w-0 space-y-1">
-                              <div className="font-medium text-slate-900" title={v.title}>
-                                {v.title}
-                              </div>
-                              <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
-                                <span>{v.company}</span>
-                                <span aria-hidden="true">·</span>
-                                <span>{v.area}</span>
-                                {v.experience && v.experience !== 'Не указан' && (
-                                  <>
-                                    <span aria-hidden="true">·</span>
-                                    <span>{v.experience}</span>
-                                  </>
-                                )}
-                                {v.salary && (
-                                  <>
-                                    <span aria-hidden="true">·</span>
-                                    <span className="font-mono tabular-nums text-slate-700">{v.salary}</span>
-                                  </>
-                                )}
-                              </div>
-
-                              {v.source === 'hh_similar' && (v.similarSourceTitle || v.similarSourceId) && (
-                                <div className="text-[11px] text-blue-700">
-                                  Похожа на: {v.similarSourceTitle || `вакансию #${v.similarSourceId}`}
-                                </div>
-                              )}
-
-                              {v.keySkills.length > 0 && (
-                                <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                                  {v.keySkills.slice(0, 15).map((skill) => (
-                                    <span
-                                      key={skill}
-                                      className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] text-slate-700"
-                                    >
-                                      {skill}
-                                    </span>
-                                  ))}
-                                  {v.keySkills.length > 15 && (
-                                    <button
-                                      type="button"
-                                      onClick={() => setExpandedId(isOpen ? null : v.id)}
-                                      className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[11px] text-slate-500 hover:border-slate-300 hover:text-slate-800 cursor-pointer"
-                                    >
-                                      +{v.keySkills.length - 15}
-                                    </button>
-                                  )}
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                        </td>
-
-                        <td className="px-3 py-3 align-top text-xs whitespace-nowrap">
-                          <span
-                            className={
-                              v.source === 'hh_similar'
-                                ? 'font-medium text-blue-700'
-                                : 'text-slate-600'
-                            }
-                          >
-                            {SOURCE_LABELS[v.source]}
-                          </span>
-                        </td>
-
-                        <td className="px-3 py-3 align-top text-right font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
-                          {v.keySkills.length > 0 ? (
-                            v.keySkills.length
-                          ) : v.keySkillsStatus === 'parse_unconfirmed' ? (
-                            <span
-                              className="font-sans text-[11px] font-medium text-amber-700"
-                              title="Не удалось подтвердить блок тегов навыков на странице hh.ru"
-                            >
-                              не прочитались
+                {vacancyGroups.map((group) => (
+                  <Fragment key={group.key}>
+                    {hasQueryGroups && (
+                      <tr className="bg-slate-100/90 border-y border-slate-200">
+                        <td colSpan={6} className="px-5 py-2 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-slate-900">
+                              {group.order < 10000
+                                ? `Запрос ${group.order}: ${group.label}`
+                                : group.label}
                             </span>
-                          ) : v.source === 'manual' ? (
-                            <span className="font-sans text-[11px] text-slate-400">не указаны</span>
-                          ) : (
-                            <span
-                              className="font-sans text-[11px] text-slate-400"
-                              title="Работодатель не заполнил блок «Ключевые навыки» на hh.ru"
-                            >
-                              тегов нет на hh
+                            <span className="font-mono text-[11px] text-slate-600 tabular-nums">
+                              {group.items.length} вак.
                             </span>
-                          )}
-                        </td>
-
-                        <td className="px-3 py-3 align-top text-right font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
-                          {v.extractedKeywords.length}
-                        </td>
-
-                        <td className="px-3 py-3 align-middle text-xs whitespace-nowrap">
-                          {v.analysisStatus === 'done' && (
-                            <span className="font-medium text-emerald-700">
-                              Готово{v.fromCache ? ' (кэш)' : ''}
-                            </span>
-                          )}
-                          {v.analysisStatus === 'pending' && (
-                            <span className="font-medium text-amber-700">Ожидает разбора</span>
-                          )}
-                          {v.analysisStatus === 'failed' && (
-                            <span className="font-medium text-red-700" title={v.analysisError}>
-                              Ошибка разбора
-                            </span>
-                          )}
-                          {(v.descriptionTruncated || v.description.length > MAX_DESCRIPTION_CHARS) && (
-                            <div
-                              className="mt-0.5 text-[11px] font-medium text-amber-700"
-                              title={`Исходная длина описания: ${(v.truncatedFromChars ?? v.description.length).toLocaleString('ru-RU')} симв. При ИИ-разборе передаются первые ${MAX_DESCRIPTION_CHARS.toLocaleString('ru-RU')} символов.`}
-                            >
-                              Обрезано до {MAX_DESCRIPTION_CHARS.toLocaleString('ru-RU')} симв.
-                            </div>
-                          )}
-                        </td>
-
-                        <td className="py-3 pl-3 pr-5 align-middle text-right whitespace-nowrap">
-                          <div className="inline-flex items-center justify-end gap-1">
-                            {v.url && v.url.startsWith('https://') && (
-                              <a
-                                href={v.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                aria-label={`Открыть вакансию «${v.title}» на hh.ru`}
-                                className="rounded p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-800"
-                              >
-                                <ExternalLink className="h-3.5 w-3.5" />
-                              </a>
-                            )}
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              aria-label={`Перезапустить ИИ-разбор для «${v.title}»`}
-                              onClick={() =>
-                                onStartAnalyze({
-                                  vacancyIds: [v.id],
-                                  batchSize: 1,
-                                  delayMs: 1000,
-                                  forceReanalyze: v.analysisStatus === 'done',
-                                  model: selectedModel,
-                                })
-                              }
-                              className="rounded p-1.5 text-slate-400 hover:bg-slate-100 hover:text-blue-700 disabled:opacity-40 cursor-pointer"
-                            >
-                              <RefreshCw className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              aria-label={`Удалить вакансию «${v.title}»`}
-                              onClick={() => onDeleteVacancy(v.id)}
-                              className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-700 cursor-pointer"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
                           </div>
                         </td>
                       </tr>
+                    )}
+                    {group.items.map((v) => {
+                      const isOpen = expandedId === v.id;
+                      return (
+                        <Fragment key={v.id}>
+                          <tr className="hover:bg-slate-50/70 transition-colors">
+                            <td className="py-3 pl-5 pr-3 align-top">
+                              <div className="flex items-start gap-2 min-w-0">
+                                <button
+                                  type="button"
+                                  aria-expanded={isOpen}
+                                  aria-label={`Показать детали вакансии «${v.title}»`}
+                                  onClick={() => setExpandedId(isOpen ? null : v.id)}
+                                  className="mt-0.5 rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 shrink-0 cursor-pointer"
+                                >
+                                  {isOpen ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+                                </button>
+                                <div className="min-w-0 space-y-1">
+                                  <div className="font-medium text-slate-900" title={v.title}>
+                                    {v.title}
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
+                                    <span>{v.company}</span>
+                                    <span aria-hidden="true">·</span>
+                                    <span>{v.area}</span>
+                                    {v.experience && v.experience !== 'Не указан' && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span>{v.experience}</span>
+                                      </>
+                                    )}
+                                    {v.salary && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span className="font-mono tabular-nums text-slate-700">{v.salary}</span>
+                                      </>
+                                    )}
+                                  </div>
 
-                      {isOpen && (
-                        <tr className="bg-slate-50/70">
-                          <td colSpan={6} className="px-10 py-4 text-xs space-y-3">
-                            {v.analysisError && (
-                              <p className="font-medium text-red-700">
-                                Причина ошибки ИИ-разбора: {v.analysisError}
-                              </p>
-                            )}
-                            {(v.descriptionTruncated || v.description.length > MAX_DESCRIPTION_CHARS) && (
-                              <p className="font-medium text-amber-800">
-                                Внимание: описание содержит {(v.truncatedFromChars ?? v.description.length).toLocaleString('ru-RU')} символов — при отправке в Gemini передаются первые {MAX_DESCRIPTION_CHARS.toLocaleString('ru-RU')} символов.
-                              </p>
-                            )}
+                                  {v.source === 'hh_similar' && (v.similarSourceTitle || v.similarSourceId) && (
+                                    <div className="text-[11px] text-blue-700">
+                                      Похожа на: {v.similarSourceTitle || `вакансию #${v.similarSourceId}`}
+                                    </div>
+                                  )}
 
-                            <div>
-                              <p className="font-semibold text-slate-700">
-                                Теги ключевых навыков hh.ru ({v.keySkills.length})
-                              </p>
-                              <p className="mt-1 text-slate-600">
-                                {v.keySkills.length > 0
-                                  ? v.keySkills.join(' · ')
-                                  : v.keySkillsStatus === 'parse_unconfirmed'
-                                    ? 'Теги не удалось прочитать со страницы hh.ru'
-                                    : v.source === 'manual'
-                                      ? 'Теги не указаны'
-                                      : 'тегов нет на hh'}
-                              </p>
-                            </div>
-
-                            {v.extractedKeywords.length > 0 && (
-                              <div>
-                                <p className="font-semibold text-slate-700">
-                                  Извлечённые слова и фразы ({v.extractedKeywords.length})
-                                </p>
-                                <div className="mt-1.5 grid grid-cols-1 gap-2 md:grid-cols-2">
-                                  {(['technologies', 'tasks', 'domain', 'soft_skills'] as const).map((grp) => {
-                                    const list = v.extractedKeywords.filter((k) => k.group === grp);
-                                    if (list.length === 0) return null;
-                                    return (
-                                      <div key={grp} className="text-slate-700">
-                                        <span className="font-medium text-slate-900">
-                                          {KEYWORD_GROUP_LABELS[grp]}:
-                                        </span>{' '}
-                                        {list
-                                          .map(
-                                            (k) =>
-                                              `${k.term}${k.level === 'plus' ? ` (${REQUIREMENT_LEVEL_LABELS.plus.toLowerCase()})` : ''}`,
-                                          )
-                                          .join(' · ')}
-                                      </div>
-                                    );
-                                  })}
+                                  {v.keySkills.length > 0 && (
+                                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                                      {v.keySkills.slice(0, 15).map((skill) => (
+                                        <span
+                                          key={skill}
+                                          className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] text-slate-700"
+                                        >
+                                          {skill}
+                                        </span>
+                                      ))}
+                                      {v.keySkills.length > 15 && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setExpandedId(isOpen ? null : v.id)}
+                                          className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[11px] text-slate-500 hover:border-slate-300 hover:text-slate-800 cursor-pointer"
+                                        >
+                                          +{v.keySkills.length - 15}
+                                        </button>
+                                      )}
+                                    </div>
+                                  )}
                                 </div>
                               </div>
-                            )}
+                            </td>
 
-                            <div>
-                              <p className="font-semibold text-slate-700">Полное описание вакансии</p>
-                              <p className="mt-1 max-h-48 overflow-y-auto whitespace-pre-wrap leading-relaxed text-slate-600">
-                                {v.description}
-                              </p>
-                            </div>
-                          </td>
-                        </tr>
-                      )}
-                    </Fragment>
-                  );
-                })}
+                            <td className="px-3 py-3 align-top text-xs whitespace-nowrap">
+                              <span
+                                className={
+                                  v.source === 'hh_similar'
+                                    ? 'font-medium text-blue-700'
+                                    : 'text-slate-600'
+                                }
+                              >
+                                {SOURCE_LABELS[v.source]}
+                              </span>
+                            </td>
+
+                            <td className="px-3 py-3 align-top text-right font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
+                              {v.keySkills.length > 0 ? (
+                                v.keySkills.length
+                              ) : v.keySkillsStatus === 'parse_unconfirmed' ? (
+                                <span
+                                  className="font-sans text-[11px] font-medium text-amber-700"
+                                  title="Не удалось подтвердить блок тегов навыков на странице hh.ru"
+                                >
+                                  не прочитались
+                                </span>
+                              ) : v.source === 'manual' ? (
+                                <span className="font-sans text-[11px] text-slate-400">не указаны</span>
+                              ) : (
+                                <span
+                                  className="font-sans text-[11px] text-slate-400"
+                                  title="Работодатель не заполнил блок «Ключевые навыки» на hh.ru"
+                                >
+                                  тегов нет на hh
+                                </span>
+                              )}
+                            </td>
+
+                            <td className="px-3 py-3 align-top text-right font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
+                              {v.extractedKeywords.length}
+                            </td>
+
+                            <td className="px-3 py-3 align-middle text-xs whitespace-nowrap">
+                              {v.analysisStatus === 'done' && (
+                                <span className="font-medium text-emerald-700">
+                                  Готово{v.fromCache ? ' (кэш)' : ''}
+                                </span>
+                              )}
+                              {v.analysisStatus === 'pending' && (
+                                <span className="font-medium text-amber-700">Ожидает разбора</span>
+                              )}
+                              {v.analysisStatus === 'failed' && (
+                                <span className="font-medium text-red-700" title={v.analysisError}>
+                                  Ошибка разбора
+                                </span>
+                              )}
+                              {(v.descriptionTruncated || v.description.length > MAX_DESCRIPTION_CHARS) && (
+                                <div
+                                  className="mt-0.5 text-[11px] font-medium text-amber-700"
+                                  title={`Исходная длина описания: ${(v.truncatedFromChars ?? v.description.length).toLocaleString('ru-RU')} симв. При ИИ-разборе передаются первые ${MAX_DESCRIPTION_CHARS.toLocaleString('ru-RU')} символов.`}
+                                >
+                                  Обрезано до {MAX_DESCRIPTION_CHARS.toLocaleString('ru-RU')} симв.
+                                </div>
+                              )}
+                            </td>
+
+                            <td className="py-3 pl-3 pr-5 align-middle text-right whitespace-nowrap">
+                              <div className="inline-flex items-center justify-end gap-1">
+                                {v.url && v.url.startsWith('https://') && (
+                                  <a
+                                    href={v.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    aria-label={`Открыть вакансию «${v.title}» на hh.ru`}
+                                    className="rounded p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-800"
+                                  >
+                                    <ExternalLink className="h-3.5 w-3.5" />
+                                  </a>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  aria-label={`Перезапустить ИИ-разбор для «${v.title}»`}
+                                  onClick={() =>
+                                    onStartAnalyze({
+                                      vacancyIds: [v.id],
+                                      batchSize: 1,
+                                      delayMs: 1000,
+                                      forceReanalyze: v.analysisStatus === 'done',
+                                      model: selectedModel,
+                                    })
+                                  }
+                                  className="rounded p-1.5 text-slate-400 hover:bg-slate-100 hover:text-blue-700 disabled:opacity-40 cursor-pointer"
+                                >
+                                  <RefreshCw className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Удалить вакансию «${v.title}»`}
+                                  onClick={() => onDeleteVacancy(v.id)}
+                                  className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-700 cursor-pointer"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+
+                          {isOpen && (
+                            <tr className="bg-slate-50/70">
+                              <td colSpan={6} className="px-10 py-4 text-xs space-y-3">
+                                {v.analysisError && (
+                                  <p className="font-medium text-red-700">
+                                    Причина ошибки ИИ-разбора: {v.analysisError}
+                                  </p>
+                                )}
+                                {(v.descriptionTruncated || v.description.length > MAX_DESCRIPTION_CHARS) && (
+                                  <p className="font-medium text-amber-800">
+                                    Внимание: описание содержит {(v.truncatedFromChars ?? v.description.length).toLocaleString('ru-RU')} символов — при отправке на ИИ-разбор передаются первые {MAX_DESCRIPTION_CHARS.toLocaleString('ru-RU')} символов.
+                                  </p>
+                                )}
+
+                                <div>
+                                  <p className="font-semibold text-slate-700">
+                                    Теги ключевых навыков hh.ru ({v.keySkills.length})
+                                  </p>
+                                  <p className="mt-1 text-slate-600">
+                                    {v.keySkills.length > 0
+                                      ? v.keySkills.join(' · ')
+                                      : v.keySkillsStatus === 'parse_unconfirmed'
+                                        ? 'Теги не удалось прочитать со страницы hh.ru'
+                                        : v.source === 'manual'
+                                          ? 'Теги не указаны'
+                                          : 'тегов нет на hh'}
+                                  </p>
+                                </div>
+
+                                {v.droppedHallucinatedCount !== undefined && v.droppedHallucinatedCount > 0 && (
+                                  <p
+                                    className="text-amber-800"
+                                    title={(v.droppedHallucinatedTerms ?? []).join(', ')}
+                                  >
+                                    Проверка по тексту отбросила выдуманных ИИ слов: {v.droppedHallucinatedCount}
+                                    {v.droppedHallucinatedTerms && v.droppedHallucinatedTerms.length > 0
+                                      ? ` (${v.droppedHallucinatedTerms.join(', ')})`
+                                      : ''}
+                                  </p>
+                                )}
+
+                                {v.extractedKeywords.length > 0 && (
+                                  <div>
+                                    <p className="font-semibold text-slate-700">
+                                      Извлечённые слова и фразы ({v.extractedKeywords.length})
+                                    </p>
+                                    <div className="mt-1.5 grid grid-cols-1 gap-2 md:grid-cols-2">
+                                      {KEYWORD_GROUP_ORDER.map((grp) => {
+                                        const list = v.extractedKeywords.filter((k) => k.group === grp);
+                                        if (list.length === 0) return null;
+                                        return (
+                                          <div key={grp} className="text-slate-700">
+                                            <span className="font-medium text-slate-900">
+                                              {KEYWORD_GROUP_LABELS[grp]}:
+                                            </span>{' '}
+                                            {list
+                                              .map(
+                                                (k) =>
+                                                  `${k.term}${k.level === 'plus' ? ` (${REQUIREMENT_LEVEL_LABELS.plus.toLowerCase()})` : ''}`,
+                                              )
+                                              .join(' · ')}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
+
+                                <div>
+                                  <p className="font-semibold text-slate-700">Полное описание вакансии</p>
+                                  <p className="mt-1 max-h-48 overflow-y-auto whitespace-pre-wrap leading-relaxed text-slate-600">
+                                    {v.description}
+                                  </p>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </Fragment>
+                      );
+                    })}
+                  </Fragment>
+                ))}
               </tbody>
             </table>
           </div>

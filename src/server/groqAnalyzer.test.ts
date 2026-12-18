@@ -5,13 +5,17 @@ import {
   GroqPayloadTooLargeError,
   GroqTruncatedJsonError,
   analyzeVacancyBatchWithGroq,
+  callGroqChatCompletion,
   parseGroqVacancyJson,
 } from './groqAnalyzer';
+import { RequestTimeoutError } from './requestControl';
 import {
+  EXTRACTION_SYSTEM_INSTRUCTION,
   classifyGeminiError,
   estimateAnalysisForVacancies,
   executeBatchWithSplitRecovery,
 } from './geminiAnalyzer';
+import { buildGroqSystemInstruction } from './groqAnalyzer';
 import { MAX_GROQ_BATCH_CHARS } from '../shared/constants';
 import type { GeminiModelUsageState, Vacancy } from '../shared/types';
 
@@ -406,3 +410,98 @@ test('estimateAnalysisForVacancies uses MAX_GROQ_BATCH_CHARS (9500) for Groq mod
   assert.equal(geminiEstimate.provider, 'gemini');
   assert.equal(geminiEstimate.requiredRequests, 1);
 });
+
+test('Item 1 & Item 2 & Item 6 (Groq): buildGroqSystemInstruction has no copyable examples and analyzeVacancyBatchWithGroq drops hallucinations and corrects levels', async () => {
+  const groqPrompt = buildGroqSystemInstruction(EXTRACTION_SYSTEM_INSTRUCTION);
+  const lowerPrompt = groqPrompt.toLowerCase();
+  assert.equal(lowerPrompt.includes('conditions'), true);
+  for (const forbidden of ['фичи', 'багфиксинг', 'деплой', 'мониторинг', 'техдолг', 'kpi', 'sla', 'roi']) {
+    assert.equal(lowerPrompt.includes(forbidden), false, `Groq prompt must not include "${forbidden}"`);
+  }
+
+  const cupVacancy = makeVacancy(
+    'cup-groq',
+    [
+      'Ключевые обязанности:',
+      '• Разработка на Python и Frappe.',
+      '• Проектирование структуры данных, API и интеграций.',
+      'Будет преимуществом:',
+      '• Знание Docker, CI/CD, Git.',
+    ].join('\n'),
+  );
+
+  const mockFetch: typeof fetch = async () =>
+    new Response(
+      JSON.stringify({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                items: [
+                  {
+                    vacancyId: 'cup-groq',
+                    keywords: [
+                      { term: 'Python', group: 'technologies', level: 'required' },
+                      { term: 'интеграции', group: 'tasks', level: 'plus' },
+                      { term: 'Docker', group: 'technologies', level: 'plus' },
+                      { term: 'фичи', group: 'tasks', level: 'required' },
+                      { term: 'багфиксинг', group: 'tasks', level: 'required' },
+                      { term: 'техдолг', group: 'tasks', level: 'plus' },
+                    ],
+                  },
+                ],
+              }),
+            },
+          },
+        ],
+        usage: { total_tokens: 300 },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+
+  const result = await analyzeVacancyBatchWithGroq({
+    vacancies: [cupVacancy],
+    model: 'openai/gpt-oss-120b',
+    systemInstruction: EXTRACTION_SYSTEM_INSTRUCTION,
+    fetchImpl: mockFetch,
+    apiKey: 'gsk_test_fake_secret_token_123456',
+  });
+
+  const dropped = new Set(result.droppedByVacancyId?.get('cup-groq') ?? []);
+  assert.deepEqual(Array.from(dropped).sort(), ['багфиксинг', 'техдолг', 'фичи']);
+
+  const keywords = result.resultsByVacancyId.get('cup-groq') ?? [];
+  const byTerm = new Map(keywords.map((k) => [k.term.toLowerCase(), k]));
+  assert.equal(byTerm.has('фичи'), false);
+  assert.equal(byTerm.get('интеграции')?.level, 'required');
+  assert.equal(byTerm.get('docker')?.level, 'plus');
+});
+
+test('callGroqChatCompletion forwards AbortSignal to fetchImpl and throws RequestTimeoutError on hang', async () => {
+  let receivedSignal: AbortSignal | null | undefined;
+  const hangingFetch: typeof fetch = async (_url, init) => {
+    receivedSignal = init?.signal;
+    return new Promise(() => {});
+  };
+
+  await assert.rejects(
+    () =>
+      callGroqChatCompletion({
+        model: 'openai/gpt-oss-120b',
+        messages: [{ role: 'user', content: 'ping' }],
+        fetchImpl: hangingFetch,
+        apiKey: 'gsk_test_fake_secret_token_123456',
+        timeoutMs: 50,
+      }),
+    (err) => err instanceof RequestTimeoutError && err.providerLabel === 'Groq',
+  );
+
+  assert.equal(receivedSignal?.aborted, true, 'fetch AbortSignal must be aborted when timeout fires');
+
+  const classified = classifyGeminiError(new RequestTimeoutError(90_000, 'Groq'));
+  assert.equal(classified.httpStatus, 504);
+  assert.equal(classified.retryable, false);
+  assert.equal(classified.message.includes('Groq API'), true);
+});
+

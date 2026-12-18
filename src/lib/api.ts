@@ -84,6 +84,46 @@ export async function fetchHhAreasApi(): Promise<{
   return handleJson(res);
 }
 
+export interface HhSearchPreviewItem {
+  hhId: string;
+  title: string;
+  company?: string;
+  area?: string;
+  salary?: string;
+  url: string;
+  queryIndex?: number;
+  query?: string;
+  experience?: string;
+  queryLabel?: string;
+}
+
+export interface HhSearchPreviewGroup {
+  index: number;
+  query: string;
+  experience?: string;
+  experienceLabel: string;
+  label: string;
+  items: HhSearchPreviewItem[];
+  duplicatesSkipped: number;
+  error?: string;
+}
+
+export async function previewHhSearchApi(
+  payload: Pick<CollectRequestPayload, 'query' | 'queries' | 'areas' | 'area' | 'experience' | 'limit'>,
+): Promise<{
+  ok: boolean;
+  items: HhSearchPreviewItem[];
+  groups?: HhSearchPreviewGroup[];
+  warning?: string;
+}> {
+  const res = await fetch('/api/hh/preview', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return handleJson(res);
+}
+
 export async function startHhCollection(
   payload: CollectRequestPayload,
 ): Promise<{ ok: boolean; activeJob: ActiveJobState }> {

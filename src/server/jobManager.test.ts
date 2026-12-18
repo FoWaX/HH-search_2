@@ -1,8 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { runAnalysis, runCollection } from './jobManager';
+import { _setActiveJobForTest, requestStopActiveJob, runAnalysis, runCollection } from './jobManager';
 import type { GeminiUsageSnapshot, Vacancy, WorkspaceState } from '../shared/types';
-import { DEFAULT_STOP_WORDS } from '../shared/constants';
+import {
+  CURRENT_PROMPT_VERSION,
+  DEFAULT_STOP_WORDS,
+  buildAnalyzeRequestPayload,
+} from '../shared/constants';
+import { queryActivityLogs } from './activityLogger';
 
 function makeVacancy(id: string): Vacancy {
   return {
@@ -221,8 +226,65 @@ test('replaceExisting does NOT delete old vacancies on failure and replaces only
   );
 
   assert.equal(replaceCalls, 1);
-  assert.equal(upsertCalls, 1);
+  assert.equal(upsertCalls, 0);
   assert.deepEqual(storedVacancies.map((v) => v.id), ['hh-10000001', 'hh-10000002']);
+
+  // Scenario C (Item 17): replaceExisting + captcha AFTER 1st vacancy must preserve old vacancies and keep newly collected one via upsertVacancies
+  let storedAfterCaptcha: Vacancy[] = [makeVacancy('old-1'), makeVacancy('old-2')];
+  let replaceCaptchaCalls = 0;
+  let upsertCaptchaCalls = 0;
+  const pageTwoCards = `
+    <div data-qa="vacancy-serp__vacancy"><a data-qa="serp-item__title" href="/vacancy/20000001">First</a></div>
+    <div data-qa="vacancy-serp__vacancy"><a data-qa="serp-item__title" href="/vacancy/20000002">Second</a></div>
+  `;
+
+  const captchaMidRes = await runCollection(
+    { mode: 'search', query: 'Python', areas: ['1'], limit: 2, replaceExisting: true },
+    2,
+    0,
+    new AbortController().signal,
+    {
+      fetchSearchPage: async () => ({
+        ok: true,
+        status: 200,
+        finalUrl: 'https://hh.ru/search/vacancy?page=0',
+        body: pageTwoCards,
+      }),
+      fetchVacancyDetail: async (hhId) => {
+        if (hhId === '20000001') {
+          return { vacancy: makeVacancy('hh-20000001'), similarIds: [] };
+        }
+        return {
+          similarIds: [],
+          block: {
+            blocked: true,
+            reason: 'captcha',
+            message: 'hh.ru запросил капчу.',
+          },
+        };
+      },
+      fetchSimilarIds: async () => ({ ids: [] }),
+      replaceVacancies: (items) => {
+        replaceCaptchaCalls += 1;
+        storedAfterCaptcha = [...items];
+      },
+      upsertVacancies: (items) => {
+        upsertCaptchaCalls += 1;
+        storedAfterCaptcha.push(...items);
+      },
+      recordNotice: () => {},
+      sleep: async () => true,
+    },
+  );
+
+  assert.equal(captchaMidRes.stopReason, 'captcha');
+  assert.equal(replaceCaptchaCalls, 0, 'replaceVacancies must NOT wipe old vacancies when mid-run captcha aborts');
+  assert.equal(upsertCaptchaCalls, 1, 'Collected vacancy must be appended safely via upsertVacancies');
+  assert.deepEqual(
+    storedAfterCaptcha.map((v) => v.id),
+    ['old-1', 'old-2', 'hh-20000001'],
+    'Old vacancies must remain intact alongside partial result on mid-run captcha',
+  );
 });
 
 test('runCollection loads already-found vacancies on ordinary search-page network error and reports incomplete collection', async () => {
@@ -673,3 +735,503 @@ test('runAnalysis checks GROQ_API_KEY via isConfigured(model) for Groq models an
   assert.equal(groqResult.failed, 0);
 });
 
+test('Item 2, Item 4 & Item 15: runAnalysis persists droppedHallucinatedCount, logs grounding check, stamps v4 promptVersion, and uses workspace totals in final notice', async () => {
+  const alreadyDone: Vacancy = {
+    ...makeVacancy('v-done'),
+    analysisStatus: 'done',
+    promptVersion: CURRENT_PROMPT_VERSION,
+    extractedKeywords: [{ term: 'Python', group: 'technologies', level: 'required' }],
+  };
+  const targetPending = makeVacancy('v-new');
+
+  const ws: WorkspaceState = {
+    vacancies: [alreadyDone, targetPending],
+    resumeText: '',
+    stopWords: [...DEFAULT_STOP_WORDS],
+    synonymGroups: [],
+    lastCollectionNotice: null,
+    lastAnalysisNotice: null,
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  const notices: Array<{ completedCount: number; expectedCount: number; message: string }> = [];
+
+  await runAnalysis(
+    ['v-new'],
+    { batchSize: 1, delayMs: 1000, model: 'gemini-4-hydrogen' },
+    new AbortController().signal,
+    {
+      loadWs: () => ws,
+      saveWs: (next) => next,
+      getCached: () => null,
+      setCached: () => {},
+      isConfigured: () => true,
+      runBatch: async () => ({
+        resultsByVacancyId: new Map([
+          ['v-new', [{ term: 'Python', group: 'technologies', level: 'required' }]],
+        ]),
+        droppedByVacancyId: new Map([
+          ['v-new', ['фичи', 'техдолг']],
+        ]),
+        totalTokens: 120,
+      }),
+      recordOutcome: () => makeEmptyUsageSnapshot(),
+      recordNotice: (n) => notices.push({
+        completedCount: n.completedCount,
+        expectedCount: n.expectedCount,
+        message: n.message,
+      }),
+      sleep: async () => true,
+    },
+  );
+
+  assert.equal(targetPending.promptVersion, CURRENT_PROMPT_VERSION);
+  assert.equal(targetPending.droppedHallucinatedCount, 2);
+  assert.deepEqual(targetPending.droppedHallucinatedTerms, ['фичи', 'техдолг']);
+
+  // Item 15: Notice denominator and numerator reflect entire workspace (2 of 2, not 1 of 1)
+  assert.equal(notices[0]?.completedCount, 2);
+  assert.equal(notices[0]?.expectedCount, 2);
+  assert.equal(notices[0]?.message.includes('2 из 2'), true);
+
+  // Item 2: Journal logs how many words were dropped per vacancy
+  const recentLogs = queryActivityLogs({ category: 'gemini', limit: 20 }).entries;
+  const groundingLog = recentLogs.find((e) => e.action === 'gemini.grounding.checked');
+  assert.ok(groundingLog, 'Expected gemini.grounding.checked activity log entry');
+  assert.equal(groundingLog.message.includes('2'), true);
+});
+
+test('Item 14: runCollection respects selectedHhIds and skips unchecked search results', async () => {
+  const fetchedIds: string[] = [];
+  let searchPageCalls = 0;
+
+  const result = await runCollection(
+    {
+      mode: 'search',
+      query: 'Python',
+      areas: ['1'],
+      limit: 10,
+      selectedHhIds: ['55550002', '55550003'],
+    },
+    10,
+    0,
+    new AbortController().signal,
+    {
+      fetchSearchPage: async () => {
+        searchPageCalls += 1;
+        return { ok: true, status: 200, finalUrl: 'https://hh.ru/search/vacancy', body: '' };
+      },
+      fetchVacancyDetail: async (hhId) => {
+        fetchedIds.push(hhId);
+        return { vacancy: makeVacancy(`hh-${hhId}`), similarIds: [] };
+      },
+      fetchSimilarIds: async () => ({ ids: [] }),
+      replaceVacancies: () => {},
+      upsertVacancies: () => {},
+      recordNotice: () => {},
+      sleep: async () => true,
+    },
+  );
+
+  assert.equal(searchPageCalls, 0, 'When selectedHhIds are provided, skip re-scraping search SERP pages');
+  assert.deepEqual(fetchedIds, ['55550002', '55550003']);
+  assert.equal(result.collectedPrimary, 2);
+});
+
+test('buildAnalyzeRequestPayload preserves active Groq model, batchSize, and delayMs for banner and force-reanalyze actions', () => {
+  const bannerPayload = buildAnalyzeRequestPayload(
+    { model: 'openai/gpt-oss-120b', batchSize: 1, delaySec: 15 },
+    { vacancyIds: ['v1', 'v2'], forceReanalyze: true },
+  );
+  assert.equal(bannerPayload.model, 'openai/gpt-oss-120b');
+  assert.equal(bannerPayload.batchSize, 1);
+  assert.equal(bannerPayload.delayMs, 15000);
+  assert.equal(bannerPayload.forceReanalyze, true);
+  assert.deepEqual(bannerPayload.vacancyIds, ['v1', 'v2']);
+
+  // Invalid/unknown override falls back to active selection, never silently downgrading to Gemini
+  const unknownOverride = buildAnalyzeRequestPayload(
+    { model: 'qwen/qwen3.8-27b', batchSize: 2, delaySec: 15 },
+    { onlyFailedOrPending: true },
+  );
+  assert.equal(unknownOverride.model, 'qwen/qwen3.8-27b');
+  assert.equal(unknownOverride.batchSize, 2);
+  assert.equal(unknownOverride.delayMs, 15000);
+});
+
+test('runAnalysis with forceReanalyze: true re-analyzes done vacancies on newly selected Groq model bypassing cache', async () => {
+  const alreadyDoneOnGemini: Vacancy = {
+    ...makeVacancy('v-cmp-1'),
+    analysisStatus: 'done',
+    promptVersion: CURRENT_PROMPT_VERSION,
+    extractedKeywords: [{ term: 'Python', group: 'technologies', level: 'required' }],
+  };
+
+  const ws: WorkspaceState = {
+    vacancies: [alreadyDoneOnGemini],
+    resumeText: '',
+    stopWords: [...DEFAULT_STOP_WORDS],
+    synonymGroups: [],
+    lastCollectionNotice: null,
+    lastAnalysisNotice: null,
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  const seenModels: string[] = [];
+  let cacheHitsAttempted = 0;
+
+  const res = await runAnalysis(
+    ['v-cmp-1'],
+    {
+      vacancyIds: ['v-cmp-1'],
+      forceReanalyze: true,
+      batchSize: 1,
+      delayMs: 1000,
+      model: 'openai/gpt-oss-120b',
+    },
+    new AbortController().signal,
+    {
+      loadWs: () => ws,
+      saveWs: (next) => next,
+      getCached: () => {
+        cacheHitsAttempted += 1;
+        return [{ term: 'StaleCached', group: 'technologies', level: 'required' }];
+      },
+      setCached: () => {},
+      isConfigured: () => true,
+      runBatch: async (batch, model) => {
+        seenModels.push(model ?? 'undefined');
+        return {
+          resultsByVacancyId: new Map([
+            [
+              batch[0].id,
+              [
+                { term: 'Python', group: 'technologies', level: 'required' },
+                { term: 'Docker', group: 'technologies', level: 'required' },
+              ],
+            ],
+          ]),
+          totalTokens: 150,
+        };
+      },
+      recordOutcome: () => makeEmptyUsageSnapshot(),
+      recordNotice: () => {},
+      sleep: async () => true,
+    },
+  );
+
+  assert.equal(cacheHitsAttempted, 0, 'forceReanalyze must bypass local cache');
+  assert.deepEqual(seenModels, ['openai/gpt-oss-120b']);
+  assert.equal(res.completed, 1);
+  assert.equal(alreadyDoneOnGemini.extractedKeywords.some((k) => k.term === 'Docker'), true);
+});
+
+test('Multi-query runCollection executes queries in order, deduplicates across queries, stamps metadata, and inherits on hh_similar', async () => {
+  const savedVacancies: Vacancy[] = [];
+  const searchUrlsSeen: string[] = [];
+
+  const result = await runCollection(
+    {
+      mode: 'search',
+      areas: ['1'],
+      limit: 5,
+      includeSimilar: true,
+      similarLimit: 1,
+      queries: [
+        { query: 'backend python', experience: 'between1And3', limit: 2 },
+        { query: 'backend python', experience: 'between3And6', limit: 2 },
+        { query: 'go developer', experience: 'between3And6', limit: 2 },
+      ],
+    },
+    5,
+    1,
+    new AbortController().signal,
+    {
+      fetchSearchPage: async (url) => {
+        searchUrlsSeen.push(url);
+        if (url.includes('page=1')) {
+          return { ok: true, status: 200, finalUrl: url, body: '<div></div>' };
+        }
+        if (url.includes('between1And3')) {
+          return {
+            ok: true,
+            status: 200,
+            finalUrl: url,
+            body: `
+              <div data-qa="vacancy-serp__vacancy"><a data-qa="serp-item__title" href="/vacancy/30000001">Py1</a></div>
+              <div data-qa="vacancy-serp__vacancy"><a data-qa="serp-item__title" href="/vacancy/30000002">Py2</a></div>
+            `,
+          };
+        }
+        if (url.includes('python') && url.includes('between3And6')) {
+          // 30000002 is duplicate of query 1 and must be skipped
+          return {
+            ok: true,
+            status: 200,
+            finalUrl: url,
+            body: `
+              <div data-qa="vacancy-serp__vacancy"><a data-qa="serp-item__title" href="/vacancy/30000002">Py2-dup</a></div>
+              <div data-qa="vacancy-serp__vacancy"><a data-qa="serp-item__title" href="/vacancy/30000003">Py3</a></div>
+            `,
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          finalUrl: url,
+          body: `
+            <div data-qa="vacancy-serp__vacancy"><a data-qa="serp-item__title" href="/vacancy/40000001">Go1</a></div>
+          `,
+        };
+      },
+      fetchVacancyDetail: async (hhId, source, _signal, similarSourceId, similarSourceTitle) => ({
+        vacancy: {
+          ...makeVacancy(`hh-${hhId}`),
+          hhId,
+          source,
+          similarSourceId,
+          similarSourceTitle,
+        },
+        similarIds: [],
+      }),
+      fetchSimilarIds: async () => ({ ids: ['50000001'] }),
+      upsertVacancies: (items) => savedVacancies.push(...items),
+      recordNotice: () => {},
+      sleep: async () => true,
+    },
+  );
+
+  const page0Urls = searchUrlsSeen.filter((u) => u.includes('page=0'));
+  assert.equal(page0Urls.length, 3);
+  assert.equal(page0Urls[0].includes('between1And3'), true);
+  assert.equal(page0Urls[1].includes('between3And6') && page0Urls[1].includes('python'), true);
+  assert.equal(page0Urls[2].includes('go'), true);
+  assert.equal(result.collectedPrimary, 4);
+  assert.equal(result.collectedSimilar, 1);
+  assert.equal(result.stopReason, undefined);
+
+  assert.deepEqual(
+    savedVacancies.map((v) => ({ id: v.id, idx: v.searchQueryIndex, label: v.searchQueryLabel, source: v.source })),
+    [
+      { id: 'hh-30000001', idx: 1, label: 'backend python · От 1 года до 3 лет', source: 'hh_search' },
+      { id: 'hh-30000002', idx: 1, label: 'backend python · От 1 года до 3 лет', source: 'hh_search' },
+      { id: 'hh-30000003', idx: 2, label: 'backend python · От 3 до 6 лет', source: 'hh_search' },
+      { id: 'hh-40000001', idx: 3, label: 'go developer · От 3 до 6 лет', source: 'hh_search' },
+      { id: 'hh-50000001', idx: 1, label: 'backend python · От 1 года до 3 лет', source: 'hh_similar' },
+    ],
+  );
+
+  assert.equal(result.queryProgress?.length, 3);
+  assert.equal(result.queryProgress?.[0].collectedCount, 2);
+  assert.equal(result.queryProgress?.[0].duplicatesSkipped, 0);
+  assert.equal(result.queryProgress?.[1].collectedCount, 1);
+  assert.equal(result.queryProgress?.[1].duplicatesSkipped, 1);
+  assert.equal(result.queryProgress?.[2].collectedCount, 1);
+  assert.equal(result.queryProgress?.[2].status, 'done');
+});
+
+test('Multi-query runCollection stops remaining queries on captcha while preserving prior collected vacancies', async () => {
+  const stored: Vacancy[] = [makeVacancy('existing-1')];
+  let replaceCalled = 0;
+
+  const res = await runCollection(
+    {
+      mode: 'search',
+      areas: ['1'],
+      limit: 5,
+      replaceExisting: true,
+      queries: [
+        { query: 'python', experience: 'between1And3', limit: 1 },
+        { query: 'go', experience: 'between3And6', limit: 1 },
+        { query: 'rust', experience: 'between3And6', limit: 1 },
+      ],
+    },
+    5,
+    0,
+    new AbortController().signal,
+    {
+      fetchSearchPage: async (url) => {
+        if (url.includes('python')) {
+          return {
+            ok: true,
+            status: 200,
+            finalUrl: url,
+            body: `<div data-qa="vacancy-serp__vacancy"><a data-qa="serp-item__title" href="/vacancy/60000001">Py</a></div>`,
+          };
+        }
+        return {
+          ok: false,
+          status: 200,
+          finalUrl: 'https://hh.ru/account/captcha',
+          body: 'Подтвердите, что вы не робот',
+          block: {
+            blocked: true,
+            reason: 'captcha',
+            message: 'hh.ru запросил капчу.',
+          },
+        };
+      },
+      fetchVacancyDetail: async (hhId, source) => ({
+        vacancy: { ...makeVacancy(`hh-${hhId}`), hhId, source },
+        similarIds: [],
+      }),
+      fetchSimilarIds: async () => ({ ids: [] }),
+      replaceVacancies: () => {
+        replaceCalled += 1;
+      },
+      upsertVacancies: (items) => stored.push(...items),
+      recordNotice: () => {},
+      sleep: async () => true,
+    },
+  );
+
+  assert.equal(res.stopReason, 'captcha');
+  assert.equal(res.collectedPrimary, 1);
+  assert.equal(replaceCalled, 0, 'Must NOT wipe existing vacancies on mid-run captcha');
+  assert.deepEqual(stored.map((v) => v.id), ['existing-1', 'hh-60000001']);
+  assert.equal(res.queryProgress?.[0].status, 'done');
+  assert.equal(res.queryProgress?.[1].status, 'error');
+  assert.equal(res.queryProgress?.[2].status, 'skipped');
+});
+
+test('runAnalysis stops immediately when signal is aborted while runBatch hangs forever and skips error outcome recording', async () => {
+  const ws: WorkspaceState = {
+    vacancies: [makeVacancy('hang-1'), makeVacancy('hang-2')],
+    resumeText: '',
+    stopWords: [...DEFAULT_STOP_WORDS],
+    synonymGroups: [],
+    lastCollectionNotice: null,
+    lastAnalysisNotice: null,
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  let receivedSignal: AbortSignal | undefined;
+  let recordedOutcomes = 0;
+  const controller = new AbortController();
+
+  const startedAt = Date.now();
+  const promise = runAnalysis(
+    ['hang-1', 'hang-2'],
+    { batchSize: 2, delayMs: 1000, model: 'gemini-4-hydrogen' },
+    controller.signal,
+    {
+      loadWs: () => ws,
+      saveWs: (next) => next,
+      getCached: () => null,
+      setCached: () => {},
+      isConfigured: () => true,
+      requestTimeoutMs: 5000,
+      runBatch: async (_vacancies, _model, reqSignal) => {
+        receivedSignal = reqSignal;
+        // Simulate an SDK call that ignores abortSignal and never resolves
+        return new Promise(() => {});
+      },
+      recordOutcome: () => {
+        recordedOutcomes += 1;
+        return makeEmptyUsageSnapshot();
+      },
+      recordNotice: () => {},
+      sleep: async () => true,
+    },
+  );
+
+  // Abort shortly after the batch starts
+  setTimeout(() => controller.abort(), 30);
+
+  const result = await promise;
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(result.stopReason, 'stopped_by_user');
+  assert.equal(receivedSignal?.aborted, true, 'AbortSignal must be forwarded and aborted');
+  assert.equal(recordedOutcomes, 0, 'User-initiated abort must not be counted as an API error');
+  assert.equal(elapsedMs < 1000, true, `Expected immediate abort (<1000ms), got ${elapsedMs}ms`);
+});
+
+test('runAnalysis times out a hanging runBatch promptly with a clear Russian error message and does not retry infinitely', async () => {
+  const ws: WorkspaceState = {
+    vacancies: [makeVacancy('to-1')],
+    resumeText: '',
+    stopWords: [...DEFAULT_STOP_WORDS],
+    synonymGroups: [],
+    lastCollectionNotice: null,
+    lastAnalysisNotice: null,
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  let attempts = 0;
+  const controller = new AbortController();
+  const savedErrors: string[] = [];
+
+  const result = await runAnalysis(
+    ['to-1'],
+    { batchSize: 1, delayMs: 1000, model: 'gemini-4-hydrogen' },
+    controller.signal,
+    {
+      loadWs: () => ws,
+      saveWs: (next) => {
+        for (const v of next.vacancies) {
+          if (v.analysisError) savedErrors.push(v.analysisError);
+        }
+        return next;
+      },
+      getCached: () => null,
+      setCached: () => {},
+      isConfigured: () => true,
+      requestTimeoutMs: 60,
+      runBatch: async () => {
+        attempts += 1;
+        return new Promise(() => {});
+      },
+      recordOutcome: () => makeEmptyUsageSnapshot(),
+      recordNotice: () => {},
+      sleep: async () => true,
+    },
+  );
+
+  assert.equal(attempts, 1, 'Timeout must fail fast without retrying multiple times');
+  assert.equal(result.failed, 1);
+  assert.equal(savedErrors.length > 0, true);
+  assert.equal(savedErrors[0].includes('Превышено время ожидания ответа от Gemini API'), true);
+});
+
+test('requestStopActiveJob transitions running -> stopping -> stopped (force-stop) cleanly', () => {
+  const controller = new AbortController();
+  _setActiveJobForTest(
+    {
+      id: 'analyze-test-force-stop',
+      kind: 'analysis',
+      status: 'running',
+      stage: 'Пакет 1 из 3…',
+      completed: 4,
+      total: 12,
+      failed: 0,
+      fromCache: 0,
+      startedAt: new Date().toISOString(),
+    },
+    controller,
+  );
+
+  try {
+    const persisted: Array<{ kind: string; status: string; message: string }> = [];
+    const first = requestStopActiveJob({
+      persistNotice: (kind, notice) => persisted.push({ kind, status: notice.status, message: notice.message }),
+    });
+    assert.equal(first?.status, 'stopping');
+    assert.equal(controller.signal.aborted, true);
+    assert.equal(persisted.length, 0);
+
+    const second = requestStopActiveJob({
+      persistNotice: (kind, notice) => persisted.push({ kind, status: notice.status, message: notice.message }),
+    });
+    assert.equal(second?.status, 'stopped');
+    assert.equal(second?.reason, 'stopped_by_user');
+    assert.equal(second?.completed, 4);
+    assert.equal(second?.total, 12);
+    assert.equal(second?.finishedAt !== undefined, true);
+    assert.equal(persisted.length, 1);
+    assert.equal(persisted[0].kind, 'analysis');
+    assert.equal(persisted[0].status, 'stopped');
+  } finally {
+    _setActiveJobForTest(null, null);
+  }
+});

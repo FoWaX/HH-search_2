@@ -5,6 +5,7 @@ import {
   buildHhSimilarSearchUrl,
   detectHhBlockOrCaptcha,
   parseHhSearchHtml,
+  parseHhSearchPreviewHtml,
   parseHhVacancyHtml,
   validateHhUrl,
 } from './hhParser';
@@ -240,5 +241,37 @@ test('parseHhVacancyHtml extracts all skills from hh.ru Magritte vacancy-skill-l
   assert.ok(emptyParsed);
   assert.deepEqual(emptyParsed.vacancy.keySkills, []);
   assert.equal(emptyParsed.vacancy.keySkillsStatus, 'empty_on_hh');
+});
+
+test('Item 14: parseHhSearchPreviewHtml extracts titles, companies, areas, salaries and deduplicates SERP cards', () => {
+  const html = `
+    <div data-qa="vacancy-serp__vacancy">
+      <a data-qa="serp-item__title" href="https://hh.ru/vacancy/11112222?query=python">Python Developer</a>
+      <a data-qa="vacancy-serp__vacancy-employer">ООО Альфа</a>
+      <span data-qa="vacancy-serp__vacancy-address">Москва</span>
+      <span data-qa="vacancy-serp__vacancy-compensation">от 250 000 ₽</span>
+    </div>
+    <div data-qa="vacancy-serp__vacancy">
+      <a data-qa="serp-item__title" href="/vacancy/33334444">DWH Engineer (ETL)</a>
+      <a data-qa="vacancy-serp__vacancy-employer">ООО Бета</a>
+      <span data-qa="vacancy-serp__vacancy-address">Санкт-Петербург</span>
+    </div>
+    <div data-qa="vacancy-serp__vacancy">
+      <a data-qa="serp-item__title" href="/vacancy/11112222">Duplicate Alpha</a>
+    </div>
+  `;
+
+  const preview = parseHhSearchPreviewHtml(html);
+  assert.equal(preview.length, 2);
+  assert.deepEqual(preview[0], {
+    hhId: '11112222',
+    title: 'Python Developer',
+    company: 'ООО Альфа',
+    area: 'Москва',
+    salary: 'от 250 000 ₽',
+    url: 'https://hh.ru/vacancy/11112222',
+  });
+  assert.equal(preview[1].hhId, '33334444');
+  assert.equal(preview[1].title, 'DWH Engineer (ETL)');
 });
 

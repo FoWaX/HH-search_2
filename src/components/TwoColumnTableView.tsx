@@ -1,6 +1,10 @@
 import { useMemo, useState } from 'react';
 import { EyeOff, GitMerge, Search, X } from 'lucide-react';
-import { KEYWORD_GROUP_LABELS, KEYWORD_GROUP_ORDER } from '../shared/constants';
+import {
+  KEYWORD_GROUP_LABELS,
+  SKILL_KEYWORD_GROUP_ORDER,
+} from '../shared/constants';
+import { formatKeywordOriginRu } from '../shared/exportUtils';
 import { normalizeText } from '../shared/matcher';
 import type {
   AnalyticsSummary,
@@ -27,10 +31,12 @@ export function TwoColumnTableView({
   onMergeSynonym,
 }: TwoColumnTableViewProps) {
   const [searchTerm, setSearchTerm] = useState('');
+  const [sectionMode, setSectionMode] = useState<'skills' | 'conditions'>('skills');
   const [groupFilter, setGroupFilter] = useState<'all' | KeywordGroup>('all');
   const [levelFilter, setLevelFilter] = useState<'all' | 'required' | 'plus'>('all');
   const [resumeFilter, setResumeFilter] = useState<'all' | 'matched' | 'similar' | 'missing'>('all');
-  const [minFreq, setMinFreq] = useState(1);
+  const [onlyFrequent, setOnlyFrequent] = useState(true);
+  const [minFreq, setMinFreq] = useState(3);
 
   // Quick merge modal state
   const [mergingTerm, setMergingTerm] = useState<string | null>(null);
@@ -45,11 +51,34 @@ export function TwoColumnTableView({
     return map;
   }, [vacancies]);
 
+  const effectiveMinFreq = onlyFrequent ? Math.max(3, minFreq) : minFreq;
+
+  const { skillKeywordsTotal, conditionKeywordsTotal, hiddenRareCount } = useMemo(() => {
+    let skills = 0;
+    let conditions = 0;
+    let rare = 0;
+    for (const kw of analytics.textKeywords) {
+      if (kw.group === 'conditions') {
+        conditions += 1;
+        if (sectionMode === 'conditions' && kw.vacancyCount < 3) rare += 1;
+      } else {
+        skills += 1;
+        if (sectionMode === 'skills' && kw.vacancyCount < 3) rare += 1;
+      }
+    }
+    return { skillKeywordsTotal: skills, conditionKeywordsTotal: conditions, hiddenRareCount: rare };
+  }, [analytics.textKeywords, sectionMode]);
+
   const filteredTextKeywords = useMemo(() => {
     const normSearch = normalizeText(searchTerm);
     return analytics.textKeywords.filter((item) => {
-      if (item.vacancyCount < minFreq) return false;
-      if (groupFilter !== 'all' && item.group !== groupFilter) return false;
+      if (sectionMode === 'conditions') {
+        if (item.group !== 'conditions') return false;
+      } else {
+        if (item.group === 'conditions') return false;
+        if (groupFilter !== 'all' && item.group !== groupFilter) return false;
+      }
+      if (item.vacancyCount < effectiveMinFreq) return false;
       if (levelFilter === 'required' && item.requiredCount === 0) return false;
       if (levelFilter === 'plus' && item.plusCount === 0) return false;
       if (resumeFilter === 'matched' && item.resumeStatus !== 'present') return false;
@@ -61,12 +90,12 @@ export function TwoColumnTableView({
       }
       return true;
     });
-  }, [analytics.textKeywords, searchTerm, groupFilter, levelFilter, resumeFilter, minFreq]);
+  }, [analytics.textKeywords, sectionMode, searchTerm, groupFilter, levelFilter, resumeFilter, effectiveMinFreq]);
 
   const filteredHhTags = useMemo(() => {
     const normSearch = normalizeText(searchTerm);
     return analytics.hhTags.filter((item) => {
-      if (item.vacancyCount < minFreq) return false;
+      if (item.vacancyCount < effectiveMinFreq) return false;
       if (resumeFilter === 'matched' && item.resumeStatus !== 'present') return false;
       if (resumeFilter === 'similar' && item.resumeStatus !== 'similar') return false;
       if (resumeFilter === 'missing' && item.resumeStatus !== 'absent') return false;
@@ -76,7 +105,7 @@ export function TwoColumnTableView({
       }
       return true;
     });
-  }, [analytics.hhTags, searchTerm, resumeFilter, minFreq]);
+  }, [analytics.hhTags, searchTerm, resumeFilter, effectiveMinFreq]);
 
   const allCanonicalSuggestions = useMemo(() => {
     const set = new Set<string>();
@@ -91,6 +120,21 @@ export function TwoColumnTableView({
     await onMergeSynonym(mergingTerm, mergeTarget.trim());
     setMergingTerm(null);
     setMergeTarget('');
+  }
+
+  function handleShowAllFrequencies() {
+    setOnlyFrequent(false);
+    setMinFreq(1);
+  }
+
+  function handleToggleOnlyFrequent() {
+    if (onlyFrequent) {
+      setOnlyFrequent(false);
+      setMinFreq(1);
+    } else {
+      setOnlyFrequent(true);
+      if (minFreq < 3) setMinFreq(3);
+    }
   }
 
   return (
@@ -132,21 +176,45 @@ export function TwoColumnTableView({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
-            <label className="inline-flex items-center gap-1.5">
-              <span>Частота от:</span>
-              <select
-                aria-label="Минимальная частота"
-                value={minFreq}
-                onChange={(e) => setMinFreq(Number(e.target.value))}
-                className="rounded border border-slate-300 bg-white px-2 py-1.5 font-mono text-xs tabular-nums text-slate-900"
-              >
-                <option value={1}>1 вак.</option>
-                <option value={2}>2 вак.</option>
-                <option value={3}>3 вак.</option>
-                <option value={5}>5 вак.</option>
-              </select>
+          <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-600">
+            <label className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={onlyFrequent}
+                onChange={handleToggleOnlyFrequent}
+                className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+              />
+              <span>Только частые (≥ 3 вак.)</span>
             </label>
+
+            {onlyFrequent ? (
+              <button
+                type="button"
+                onClick={handleShowAllFrequencies}
+                className="rounded-md border border-blue-200 bg-blue-50/70 px-2.5 py-1.5 text-xs font-medium text-blue-800 hover:bg-blue-100/70 whitespace-nowrap cursor-pointer"
+              >
+                Показать все{hiddenRareCount > 0 ? ` (+${hiddenRareCount})` : ''}
+              </button>
+            ) : (
+              <label className="inline-flex items-center gap-1.5">
+                <span>Частота от:</span>
+                <select
+                  aria-label="Минимальная частота"
+                  value={minFreq}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    setMinFreq(val);
+                    if (val >= 3) setOnlyFrequent(true);
+                  }}
+                  className="rounded border border-slate-300 bg-white px-2 py-1.5 font-mono text-xs tabular-nums text-slate-900"
+                >
+                  <option value={1}>1 вак.</option>
+                  <option value={2}>2 вак.</option>
+                  <option value={3}>3 вак.</option>
+                  <option value={5}>5 вак.</option>
+                </select>
+              </label>
+            )}
 
             <span aria-hidden="true" className="text-slate-300">|</span>
             <span className="tabular-nums">Стоп-слов: {stopWords.length}</span>
@@ -156,29 +224,58 @@ export function TwoColumnTableView({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2.5 border-t border-slate-100">
-          {/* Group segmented control */}
-          <div className="flex flex-wrap items-center gap-1 rounded-md bg-slate-100 p-1" role="group" aria-label="Фильтр по группе">
-            <button
-              type="button"
-              onClick={() => setGroupFilter('all')}
-              className={`rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap cursor-pointer ${
-                groupFilter === 'all' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Все группы
-            </button>
-            {KEYWORD_GROUP_ORDER.map((g) => (
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Separate view toggle: Skills/Tasks vs Work Conditions */}
+            <div className="inline-flex items-center gap-1 rounded-md bg-slate-200/70 p-1" role="tablist" aria-label="Раздел требований">
               <button
-                key={g}
                 type="button"
-                onClick={() => setGroupFilter(g)}
+                role="tab"
+                aria-selected={sectionMode === 'skills'}
+                onClick={() => setSectionMode('skills')}
                 className={`rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap cursor-pointer ${
-                  groupFilter === g ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  sectionMode === 'skills' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                {KEYWORD_GROUP_LABELS[g]}
+                Навыки и задачи ({skillKeywordsTotal})
               </button>
-            ))}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sectionMode === 'conditions'}
+                onClick={() => setSectionMode('conditions')}
+                className={`rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap cursor-pointer ${
+                  sectionMode === 'conditions' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Условия работы ({conditionKeywordsTotal})
+              </button>
+            </div>
+
+            {sectionMode === 'skills' && (
+              <div className="flex flex-wrap items-center gap-1 rounded-md bg-slate-100 p-1" role="group" aria-label="Фильтр по группе">
+                <button
+                  type="button"
+                  onClick={() => setGroupFilter('all')}
+                  className={`rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap cursor-pointer ${
+                    groupFilter === 'all' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Все группы
+                </button>
+                {SKILL_KEYWORD_GROUP_ORDER.map((g) => (
+                  <button
+                    key={g}
+                    type="button"
+                    onClick={() => setGroupFilter(g)}
+                    className={`rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap cursor-pointer ${
+                      groupFilter === g ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {KEYWORD_GROUP_LABELS[g]}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Requirement level */}
@@ -257,19 +354,34 @@ export function TwoColumnTableView({
           <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
             <div>
               <h2 className="text-sm font-semibold text-slate-900">
-                Столбец 1 · Слова и фразы из описаний (ИИ)
+                {sectionMode === 'conditions'
+                  ? 'Столбец 1 · Условия работы из описаний (отделены от навыков)'
+                  : 'Столбец 1 · Слова и фразы из описаний (ИИ и список)'}
               </h2>
               <p className="mt-0.5 text-xs text-slate-500 tabular-nums">
-                Показано {filteredTextKeywords.length} из {analytics.textKeywords.length} · база: {analytics.analyzedVacancies} разобр. вак.
+                Показано {filteredTextKeywords.length} из {sectionMode === 'conditions' ? conditionKeywordsTotal : skillKeywordsTotal} · база: {analytics.analyzedVacancies} разобр. вак.
               </p>
             </div>
           </div>
 
           {filteredTextKeywords.length === 0 ? (
-            <div className="px-5 py-10 text-center text-xs text-slate-500">
-              {analytics.analyzedVacancies === 0
-                ? 'Сначала запустите ИИ-разбор вакансий или загрузите демо-выборку в разделе «Сбор вакансий».'
-                : 'Нет слов, подходящих под выбранные фильтры.'}
+            <div className="px-5 py-10 text-center text-xs text-slate-500 space-y-3">
+              <p>
+                {analytics.analyzedVacancies === 0
+                  ? 'Сначала запустите ИИ-разбор вакансий или загрузите демо-выборку в разделе «Сбор вакансий».'
+                  : onlyFrequent && (sectionMode === 'conditions' ? conditionKeywordsTotal : skillKeywordsTotal) > 0
+                    ? `В режиме «Только частые» скрыты слова с частотой меньше 3 вакансий.`
+                    : 'Нет слов, подходящих под выбранные фильтры.'}
+              </p>
+              {analytics.analyzedVacancies > 0 && onlyFrequent && (
+                <button
+                  type="button"
+                  onClick={handleShowAllFrequencies}
+                  className="inline-flex items-center rounded-md border border-blue-300 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-800 hover:bg-blue-100 cursor-pointer"
+                >
+                  Показать все
+                </button>
+              )}
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -278,6 +390,7 @@ export function TwoColumnTableView({
                   <tr className="border-b border-slate-200 bg-slate-50/80 text-slate-500">
                     <th className="py-2.5 pl-4 pr-2 font-medium">Слово / фраза</th>
                     <th className="px-2 py-2.5 font-medium">Группа</th>
+                    <th className="px-2 py-2.5 font-medium whitespace-nowrap">Находка</th>
                     <th className="px-2 py-2.5 text-right font-medium">Обяз. / Плюс</th>
                     <th className="px-2 py-2.5 text-right font-medium">Частота</th>
                     <th className="px-2 py-2.5 font-medium">Резюме</th>
@@ -305,6 +418,9 @@ export function TwoColumnTableView({
                       </td>
                       <td className="px-2 py-2.5 text-slate-600 whitespace-nowrap">
                         {KEYWORD_GROUP_LABELS[kw.group]}
+                      </td>
+                      <td className="px-2 py-2.5 text-slate-500 whitespace-nowrap">
+                        {formatKeywordOriginRu(kw.origin)}
                       </td>
                       <td className="px-2 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
                         <span className="text-slate-900">{kw.requiredCount}</span>
@@ -374,10 +490,23 @@ export function TwoColumnTableView({
           </div>
 
           {filteredHhTags.length === 0 ? (
-            <div className="px-5 py-10 text-center text-xs text-slate-500">
-              {analytics.totalVacancies === 0
-                ? 'После сбора или добавления вакансий здесь появятся все теги ключевых навыков hh.ru.'
-                : 'Нет тегов hh.ru, подходящих под текущие фильтры.'}
+            <div className="px-5 py-10 text-center text-xs text-slate-500 space-y-3">
+              <p>
+                {analytics.totalVacancies === 0
+                  ? 'После сбора или добавления вакансий здесь появятся все теги ключевых навыков hh.ru.'
+                  : onlyFrequent && analytics.hhTags.length > 0
+                    ? 'В режиме «Только частые» скрыты теги с частотой меньше 3 вакансий.'
+                    : 'Нет тегов hh.ru, подходящих под текущие фильтры.'}
+              </p>
+              {analytics.hhTags.length > 0 && onlyFrequent && (
+                <button
+                  type="button"
+                  onClick={handleShowAllFrequencies}
+                  className="inline-flex items-center rounded-md border border-blue-300 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-800 hover:bg-blue-100 cursor-pointer"
+                >
+                  Показать все
+                </button>
+              )}
             </div>
           ) : (
             <div className="overflow-x-auto">

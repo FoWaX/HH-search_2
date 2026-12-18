@@ -39,15 +39,21 @@ import {
 } from './lib/api';
 import { computeAnalytics } from './shared/analytics';
 import {
+  AI_MODEL_OPTIONS,
   CURRENT_PROMPT_VERSION,
   DEFAULT_STOP_WORDS,
   DEFAULT_SYNONYM_GROUPS,
   MAX_DESCRIPTION_CHARS,
+  buildAnalyzeRequestPayload,
+  getAiModelOption,
+  getProviderForModel,
+  isAllowedAiModel,
 } from './shared/constants';
 import { buildExcelWorkbookBytes } from './shared/exportUtils';
 import { cleanResumePhrase, normalizeText } from './shared/matcher';
 import type {
   ActiveJobState,
+  AiProvider,
   AllowedGeminiModel,
   AnalyzeRequestPayload,
   CollectRequestPayload,
@@ -91,9 +97,95 @@ export default function App() {
   const [geminiConfigured, setGeminiConfigured] = useState(false);
   const [groqConfigured, setGroqConfigured] = useState(false);
   const [geminiModel, setGeminiModel] = useState('gemini-4-hydrogen');
+  const [selectedModel, setSelectedModel] = useState<AllowedGeminiModel>(() => {
+    try {
+      const saved = window.localStorage.getItem('vacradar:selected-model');
+      if (isAllowedAiModel(saved)) return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    return AI_MODEL_OPTIONS[0].id;
+  });
+  const [batchSize, setBatchSize] = useState<number>(() => {
+    try {
+      const savedModel = window.localStorage.getItem('vacradar:selected-model');
+      const opt = isAllowedAiModel(savedModel) ? getAiModelOption(savedModel) : AI_MODEL_OPTIONS[0];
+      const savedBatch = Number(window.localStorage.getItem('vacradar:batch-size'));
+      if (Number.isFinite(savedBatch) && savedBatch >= 1 && savedBatch <= 12) return Math.round(savedBatch);
+      return opt.recommendedBatchSize;
+    } catch {
+      return AI_MODEL_OPTIONS[0].recommendedBatchSize;
+    }
+  });
+  const [delaySec, setDelaySec] = useState<number>(() => {
+    try {
+      const savedModel = window.localStorage.getItem('vacradar:selected-model');
+      const opt = isAllowedAiModel(savedModel) ? getAiModelOption(savedModel) : AI_MODEL_OPTIONS[0];
+      const savedDelay = Number(window.localStorage.getItem('vacradar:delay-sec'));
+      if (Number.isFinite(savedDelay) && savedDelay >= 1 && savedDelay <= 60) return savedDelay;
+      return opt.recommendedDelaySec;
+    } catch {
+      return AI_MODEL_OPTIONS[0].recommendedDelaySec;
+    }
+  });
   const [geminiUsage, setGeminiUsage] = useState<GeminiUsageSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [globalError, setGlobalError] = useState<string | null>(null);
+
+  const persistAiConfig = useCallback((model: AllowedGeminiModel, nextBatch: number, nextDelay: number) => {
+    try {
+      window.localStorage.setItem('vacradar:selected-model', model);
+      window.localStorage.setItem('vacradar:batch-size', String(nextBatch));
+      window.localStorage.setItem('vacradar:delay-sec', String(nextDelay));
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const handleSelectModel = useCallback(
+    (nextModel: AllowedGeminiModel) => {
+      const prevProvider = getProviderForModel(selectedModel);
+      const nextOption = getAiModelOption(nextModel);
+      const nextBatch = prevProvider !== nextOption.provider ? nextOption.recommendedBatchSize : batchSize;
+      const nextDelay = prevProvider !== nextOption.provider ? nextOption.recommendedDelaySec : delaySec;
+      setSelectedModel(nextModel);
+      if (prevProvider !== nextOption.provider) {
+        setBatchSize(nextBatch);
+        setDelaySec(nextDelay);
+      }
+      persistAiConfig(nextModel, nextBatch, nextDelay);
+      logClientAction('ui.gemini.model.change', `Выбрана модель ИИ (${nextOption.provider}): ${nextModel}.`, {
+        category: 'gemini',
+        details: { provider: nextOption.provider, model: nextModel, batchSize: nextBatch, delaySec: nextDelay },
+      });
+    },
+    [selectedModel, batchSize, delaySec, persistAiConfig],
+  );
+
+  const handleSelectProvider = useCallback(
+    (nextProvider: AiProvider) => {
+      if (nextProvider === getProviderForModel(selectedModel)) return;
+      const defaultOpt = AI_MODEL_OPTIONS.find((m) => m.provider === nextProvider) ?? AI_MODEL_OPTIONS[0];
+      handleSelectModel(defaultOpt.id);
+    },
+    [selectedModel, handleSelectModel],
+  );
+
+  const handleChangeBatchSize = useCallback(
+    (nextBatch: number) => {
+      setBatchSize(nextBatch);
+      persistAiConfig(selectedModel, nextBatch, delaySec);
+    },
+    [selectedModel, delaySec, persistAiConfig],
+  );
+
+  const handleChangeDelaySec = useCallback(
+    (nextDelay: number) => {
+      setDelaySec(nextDelay);
+      persistAiConfig(selectedModel, batchSize, nextDelay);
+    },
+    [selectedModel, batchSize, persistAiConfig],
+  );
 
   const refreshBootstrap = useCallback(async () => {
     try {
@@ -104,6 +196,17 @@ export default function App() {
       setGeminiConfigured(data.geminiConfigured);
       setGroqConfigured(Boolean(data.groqConfigured));
       setGeminiModel(data.geminiModel);
+      try {
+        const hasSavedModel = isAllowedAiModel(window.localStorage.getItem('vacradar:selected-model'));
+        if (!hasSavedModel && isAllowedAiModel(data.geminiModel)) {
+          const opt = getAiModelOption(data.geminiModel);
+          setSelectedModel(opt.id);
+          setBatchSize(opt.recommendedBatchSize);
+          setDelaySec(opt.recommendedDelaySec);
+        }
+      } catch {
+        // Ignore storage errors
+      }
       setGeminiUsage(data.geminiUsage);
       setGlobalError(null);
     } catch (err) {
@@ -231,18 +334,23 @@ export default function App() {
 
   async function handleStartAnalyze(payload: AnalyzeRequestPayload) {
     setGlobalError(null);
-    logClientAction('ui.analyze.submit', `Нажата кнопка запуска ИИ-разбора (${payload.model ?? geminiModel}).`, {
+    const finalPayload = buildAnalyzeRequestPayload(
+      { model: selectedModel, batchSize, delaySec },
+      payload,
+    );
+    logClientAction('ui.analyze.submit', `Нажата кнопка запуска ИИ-разбора (${finalPayload.model}).`, {
       category: 'gemini',
       details: {
-        model: payload.model ?? geminiModel,
-        batchSize: payload.batchSize,
-        delayMs: payload.delayMs,
-        maxRequests: payload.maxRequests,
-        vacancyIdsCount: payload.vacancyIds?.length,
+        model: finalPayload.model,
+        batchSize: finalPayload.batchSize,
+        delayMs: finalPayload.delayMs,
+        maxRequests: finalPayload.maxRequests,
+        forceReanalyze: Boolean(finalPayload.forceReanalyze),
+        vacancyIdsCount: finalPayload.vacancyIds?.length,
       },
     });
     try {
-      const res = await startAiAnalysis(payload);
+      const res = await startAiAnalysis(finalPayload);
       setActiveJob(res.activeJob);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Не удалось запустить ИИ-разбор.';
@@ -410,7 +518,7 @@ export default function App() {
       label: 'Сравнение с резюме',
       icon: FileCheck2,
       count: workspace.resumeText.trim()
-        ? `${analytics.textKeywords.filter((k) => k.inResume).length}/${analytics.textKeywords.length}`
+        ? `${analytics.textKeywords.filter((k) => k.group !== 'conditions' && k.inResume).length}/${analytics.textKeywords.filter((k) => k.group !== 'conditions').length}`
         : undefined,
     },
     {
@@ -595,11 +703,15 @@ export default function App() {
             corruptionWarning={workspace.corruptionWarning}
             stalePromptCount={stalePromptVacancyIds.length}
             truncatedDescriptionCount={truncatedDescriptionCount}
+            selectedModel={selectedModel}
             onDismissCorruptionWarning={() => void handleDismissCorruptionWarning()}
             onReanalyzeStale={() =>
               void handleStartAnalyze({
                 vacancyIds: stalePromptVacancyIds,
                 forceReanalyze: true,
+                model: selectedModel,
+                batchSize,
+                delayMs: Math.round(delaySec * 1000),
               })
             }
             onStopJob={handleStopJob}
@@ -608,11 +720,17 @@ export default function App() {
                 vacancyIds: workspace.vacancies
                   .filter((v) => v.analysisStatus === 'failed')
                   .map((v) => v.id),
+                model: selectedModel,
+                batchSize,
+                delayMs: Math.round(delaySec * 1000),
               })
             }
             onAnalyzePending={() =>
               void handleStartAnalyze({
                 onlyFailedOrPending: true,
+                model: selectedModel,
+                batchSize,
+                delayMs: Math.round(delaySec * 1000),
               })
             }
           />
@@ -632,8 +750,14 @@ export default function App() {
                   aiCacheCount={aiCacheCount}
                   geminiConfigured={geminiConfigured}
                   groqConfigured={groqConfigured}
-                  geminiModel={geminiModel}
+                  selectedModel={selectedModel}
+                  batchSize={batchSize}
+                  delaySec={delaySec}
                   geminiUsage={geminiUsage}
+                  onSelectModel={handleSelectModel}
+                  onSelectProvider={handleSelectProvider}
+                  onChangeBatchSize={handleChangeBatchSize}
+                  onChangeDelaySec={handleChangeDelaySec}
                   onStartCollect={handleStartCollect}
                   onAddManual={handleAddManual}
                   onDeleteVacancy={handleDeleteVacancy}

@@ -1,10 +1,19 @@
-import type { AiProvider, AllowedGeminiModel, HhAreaNode, KeywordGroup, RequirementLevel, SynonymGroup } from './types';
+import type {
+  AiProvider,
+  AllowedGeminiModel,
+  AnalyzeRequestPayload,
+  HhAreaNode,
+  KeywordGroup,
+  RequirementLevel,
+  SynonymGroup,
+} from './types';
 
-export const CURRENT_PROMPT_VERSION = 'v3-ru-atomic-ats-4groups';
+export const CURRENT_PROMPT_VERSION = 'v4-ru-atomic-grounded-5groups';
 export const MAX_DESCRIPTION_CHARS = 18000;
 export const MAX_BATCH_ITEMS = 12;
 export const MAX_BATCH_CHARS = 55000;
 export const MAX_GROQ_BATCH_CHARS = 9500;
+export const MAX_SEARCH_QUERIES = 6;
 
 export interface AiModelOption {
   id: AllowedGeminiModel;
@@ -74,6 +83,36 @@ export function getAiModelOption(model: AllowedGeminiModel): AiModelOption {
   return AI_MODEL_OPTIONS.find((m) => m.id === model) ?? AI_MODEL_OPTIONS[0];
 }
 
+export function isAllowedAiModel(model: unknown): model is AllowedGeminiModel {
+  return typeof model === 'string' && AI_MODEL_OPTIONS.some((opt) => opt.id === model);
+}
+
+export function buildAnalyzeRequestPayload(
+  activeConfig: {
+    model: AllowedGeminiModel;
+    batchSize: number;
+    delaySec: number;
+  },
+  overrides: AnalyzeRequestPayload = {},
+): AnalyzeRequestPayload {
+  const model = isAllowedAiModel(overrides.model) ? overrides.model : activeConfig.model;
+  const batchSize =
+    typeof overrides.batchSize === 'number' && Number.isFinite(overrides.batchSize) && overrides.batchSize >= 1
+      ? Math.min(MAX_BATCH_ITEMS, Math.round(overrides.batchSize))
+      : Math.max(1, Math.min(MAX_BATCH_ITEMS, Math.round(activeConfig.batchSize) || 1));
+  const delayMs =
+    typeof overrides.delayMs === 'number' && Number.isFinite(overrides.delayMs) && overrides.delayMs >= 0
+      ? Math.round(overrides.delayMs)
+      : Math.max(1000, Math.round(activeConfig.delaySec * 1000));
+
+  return {
+    ...overrides,
+    model,
+    batchSize,
+    delayMs,
+  };
+}
+
 export function getProviderForModel(model?: string): AiProvider {
   if (
     model === 'openai/gpt-oss-120b' ||
@@ -90,9 +129,18 @@ export const KEYWORD_GROUP_LABELS: Record<KeywordGroup, string> = {
   tasks: 'Задачи',
   domain: 'Предметная область',
   soft_skills: 'Личные качества',
+  conditions: 'Условия работы',
 };
 
 export const KEYWORD_GROUP_ORDER: KeywordGroup[] = [
+  'technologies',
+  'tasks',
+  'domain',
+  'soft_skills',
+  'conditions',
+];
+
+export const SKILL_KEYWORD_GROUP_ORDER: KeywordGroup[] = [
   'technologies',
   'tasks',
   'domain',
@@ -234,6 +282,19 @@ export const HH_EXPERIENCE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'moreThan6', label: 'Более 6 лет' },
 ];
 
+export function getExperienceLabel(value?: string): string {
+  const code = (value ?? '').trim();
+  if (!code) return 'Любой опыт';
+  const match = HH_EXPERIENCE_OPTIONS.find((opt) => opt.value === code);
+  return match ? match.label : code;
+}
+
+export function formatSearchQueryLabel(query: string, experience?: string): string {
+  const q = query.trim();
+  const expLabel = getExperienceLabel(experience);
+  return q ? `${q} · ${expLabel}` : expLabel;
+}
+
 export const DEFAULT_STOP_WORDS: string[] = [
   'опыт работы',
   'высшее образование',
@@ -309,7 +370,7 @@ export const DEFAULT_SYNONYM_GROUPS: SynonymGroup[] = [
   {
     id: 'syn-nuxt',
     canonical: 'Nuxt.js',
-    aliases: ['NuxtJS'],
+    aliases: ['NuxtJS', 'Nuxt'],
   },
   {
     id: 'syn-golang',
@@ -320,5 +381,10 @@ export const DEFAULT_SYNONYM_GROUPS: SynonymGroup[] = [
     id: 'syn-code-review',
     canonical: 'Код-ревью',
     aliases: ['Code Review', 'Code-Review', 'проведение код-ревью', 'ревью кода', 'код ревью', 'ревью'],
+  },
+  {
+    id: 'syn-metrics',
+    canonical: 'метрики',
+    aliases: ['metrics', 'metric', 'метрика'],
   },
 ];
